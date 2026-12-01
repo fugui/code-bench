@@ -611,6 +611,10 @@ func CreateRepo(c *gin.Context) {
 		return
 	}
 
+	if repo.DepartmentID != nil && *repo.DepartmentID == 0 {
+		repo.DepartmentID = nil
+	}
+
 	if err := database.DB.Create(&repo).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -749,9 +753,17 @@ func UpdateRepo(c *gin.Context) {
 		updates["branch"] = branch
 	}
 	if input.DepartmentID != nil {
-		updates["department_id"] = *input.DepartmentID
+		if *input.DepartmentID == 0 {
+			updates["department_id"] = nil
+		} else {
+			updates["department_id"] = *input.DepartmentID
+		}
 	} else if input.TeamID != nil {
-		updates["department_id"] = *input.TeamID
+		if *input.TeamID == 0 {
+			updates["department_id"] = nil
+		} else {
+			updates["department_id"] = *input.TeamID
+		}
 	}
 	if input.SubsystemID != nil || input.ServiceGroup != nil {
 		targetURL := repo.URL
@@ -858,7 +870,7 @@ func ExportRepos(c *gin.Context) {
 	writer.Write([]string{"ID", "代码仓名称", "Repo URL", "归属部门", "负责人ID", "负责人姓名", "分支", "归属产品", "服务组", "创建时间"})
 	for _, r := range repos {
 		deptName := ""
-		if r.Department.Name != "" {
+		if r.Department != nil && r.Department.Name != "" {
 			deptName = r.Department.Name
 		}
 		ownerIDStr := ""
@@ -1106,8 +1118,9 @@ func ImportRepos(c *gin.Context) {
 			continue
 		}
 
+		deptID := dept.ID
 		repo := models.Repository{
-			DepartmentID: dept.ID,
+			DepartmentID: &deptID,
 			Name:         repoName,
 			URL:          canonicalURL,
 			HTTPURL:      httpURL,

@@ -190,7 +190,7 @@ func TestImportReposRejectDuplicate(t *testing.T) {
 	// 创建一个已有仓库
 	oldRepo := models.Repository{
 		ID:           1,
-		DepartmentID: 1,
+		DepartmentID: &deptID,
 		Name:         "existing-repo",
 		URL:          "git@example.com:test/existing-repo.git",
 		HTTPURL:      "https://example.com/test/existing-repo.git",
@@ -277,14 +277,14 @@ func TestGetReposFilterName(t *testing.T) {
 
 	repo1 := models.Repository{
 		ID:           1,
-		DepartmentID: 1,
+		DepartmentID: &deptID,
 		OwnerID:      1,
 		Name:         "target-repo-1",
 		URL:          "git@example.com:test/target-repo-1.git",
 	}
 	repo2 := models.Repository{
 		ID:           2,
-		DepartmentID: 1,
+		DepartmentID: &deptID,
 		OwnerID:      1,
 		Name:         "other-repo-2",
 		URL:          "git@example.com:test/other-repo-2.git",
@@ -473,8 +473,8 @@ func TestImportReposWithDefaultDepartment(t *testing.T) {
 	}
 
 	// 验证该仓库是否被归入田主所属的部门 "研发部" (ID = 2)
-	if importedRepo.DepartmentID != dept.ID {
-		t.Errorf("expected DepartmentID to be %d, got %d", dept.ID, importedRepo.DepartmentID)
+	if importedRepo.DepartmentID == nil || *importedRepo.DepartmentID != dept.ID {
+		t.Errorf("expected DepartmentID to be %d, got %v", dept.ID, importedRepo.DepartmentID)
 	}
 
 	// 额外校验：ProjectID & HTTPURL 是否正确填充
@@ -508,7 +508,7 @@ func TestGetReposFilterDepartmentAndOwner(t *testing.T) {
 
 	repo := models.Repository{
 		ID:           1,
-		DepartmentID: 37,
+		DepartmentID: &deptID,
 		Name:         "test-dept-owner-repo",
 		URL:          "git@example.com:test/repo.git",
 		OwnerID:      1,
@@ -614,8 +614,8 @@ func TestImportReposWithNonExistentDepartmentFallback(t *testing.T) {
 		t.Fatalf("failed to find imported repo: %v", err)
 	}
 
-	if importedRepo.DepartmentID != 10 {
-		t.Errorf("expected DepartmentID to be 10 (owner's dept), got %d", importedRepo.DepartmentID)
+	if importedRepo.DepartmentID == nil || *importedRepo.DepartmentID != 10 {
+		t.Errorf("expected DepartmentID to be 10 (owner's dept), got %v", importedRepo.DepartmentID)
 	}
 }
 
@@ -672,9 +672,10 @@ func TestUpdateRepoInvalidBranch(t *testing.T) {
 	user := models.User{ID: 1, EmployeeID: "user1", Email: "u1@example.com", Name: "用户1"}
 	db.Create(&user)
 
+	deptID1 := uint(1)
 	repo := models.Repository{
 		ID:           1,
-		DepartmentID: 1,
+		DepartmentID: &deptID1,
 		OwnerID:      1,
 		Name:         "valid-repo",
 		URL:          "git@example.com:test/valid-repo.git",
@@ -955,9 +956,10 @@ func TestCreateRepoRejectDuplicate(t *testing.T) {
 	db.Create(&user)
 
 	// 预先插入已有仓库
+	deptID1 := uint(1)
 	existing := models.Repository{
 		ID:           1,
-		DepartmentID: 1,
+		DepartmentID: &deptID1,
 		OwnerID:      1,
 		Name:         "repo-unique-name",
 		URL:          "git@example.com:test/repo-unique.git",
@@ -1006,9 +1008,10 @@ func TestUpdateRepoRejectDuplicate(t *testing.T) {
 	user := models.User{ID: 1, EmployeeID: "user_upd", Email: "user_upd@example.com", Name: "更新测试用户"}
 	db.Create(&user)
 
+	deptID1 := uint(1)
 	repo1 := models.Repository{
 		ID:           1,
-		DepartmentID: 1,
+		DepartmentID: &deptID1,
 		OwnerID:      1,
 		Name:         "repo-one",
 		URL:          "git@example.com:test/repo-one.git",
@@ -1016,7 +1019,7 @@ func TestUpdateRepoRejectDuplicate(t *testing.T) {
 	}
 	repo2 := models.Repository{
 		ID:           2,
-		DepartmentID: 1,
+		DepartmentID: &deptID1,
 		OwnerID:      1,
 		Name:         "repo-two",
 		URL:          "git@example.com:test/repo-two.git",

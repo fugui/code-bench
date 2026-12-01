@@ -2,10 +2,10 @@
 
 - **文档编号**：`02-department-tree-and-idata-sync.md`
 - **日期**：2026-12-01
-- **状态**：`Proposed（待评审，v2.0 已合入跨模块架构评审意见）`
+- **状态**：`Accepted（已评审定稿 — v2.1）`
 - **主责仓库**：`code-common`（共享模型 `User` / `Department` / `Repository`、公共子树解析 `depttree`、前端公共组件 `@code/common`）、`code-bench`（同步逻辑 SSOT、共享表 DDL 唯一归口与组织管理界面）
 - **联动仓库**：`code-shield`、`code-pipeline`、`code-contract`、`code-pdm`、`code-archdoc`（均存在必须同步升级去多头 DDL 或业务/查询适配的改动；`code-markdocx` 无数据库及鉴权依赖，确认零影响）
-- **关联 ADR**：[ADR-01 架构元素四级层级演进](01-arch-element-product-tier-and-metadata-extension.md)
+- **关联文档**：[ADR-01 架构元素四级层级演进](01-arch-element-product-tier-and-metadata-extension.md)、[ADR-02 详细设计与任务分解](02-department-tree-tasks.md)
 
 ### 修订记录
 
@@ -15,6 +15,7 @@
 | **v1.1** | 2026-12-01 | **合入评审决议**：Q-1 `person_status=InValid` 为离职（但发现实测矛盾，新增 P0 核实任务）；Q-2 **取消全量 Bootstrap**，严格登录驱动「谁登录同步谁」；Q-3 存量无法对齐部门**直接删除**，随登录重建，涉及仓库归属清理流程；Q-4 部门负责人由 iData `org_manager_number` **自动覆盖**（接口已验证支持），明确解析链路与重试语义。实施计划同步裁剪。 |
 | **v1.2** | 2026-12-01 | **P0-V1 核实完成，推翻 Q-1 原判断**：抽样证实 `person_status: "InValid"` **不代表离职**（2/2 在职人员均返回 InValid），真实离职人员在 iData 中**查不到（0 行）**——即接口天然不返回离职人员，无需状态过滤。`exclude_status_values` 机制保留但永久默认空。 |
 | **v2.0** | 2026-12-01 | **合入全工作区 8 仓跨模块评审意见**：① 修正「仅 AutoMigrate 加列」误判，补齐 8 仓影响矩阵与必改清单（新增 `code-contract`/`code-pdm`/`code-archdoc`，明确 `code-markdocx` 零影响），消除多服务 AutoMigrate 导致 `idx_departments_name` 回弹或启动崩溃的 P0 隐患；② 修复模型与索引硬伤（`DeptCode` 移出 `uniqueIndex` tag 以兼容部分唯一索引与 SQLite 单测、`COALESCE(parent_id, 0)` 修复 PG 空父级唯一索引漏洞、引入不可变 `id_path` 替代 `dept_path` 前缀匹配防兄弟部门误命中、`Repository.DepartmentID` 统一演进为 `*uint`）；③ 修复 `code-pipeline` 本地重复定义 `Department` 及 M-3 遗漏表（`managed_repositories` / `managed_repo_approvals` / `schedule_configs`），明确 M-3 离线比对字典来源以弥合与 Q-2 的断层；④ 完善 `code-bench` 同步引擎并发建节点、`ManagerEmpNo` 换主管感知、首屏短超时同步与遗留 `dept_api_url` 互斥下线；⑤ 重排严格有序的 5 阶段实施路线。 |
+| **v2.1** | 2026-12-01 | **P0-V2 ~ P0-V5 全部拍板定稿（`Accepted`）**：① P0-V2 `org_manager_number` 为空时保持原 `leader_id` 不清空；② P0-V3 M-3 采用双模式（只读预检生成 75 部门映射草案 CSV + 人工复核输入执行）；③ P0-V4 `code-shield` 专项治理排行榜采用树形聚合与逐级下钻口径（含「未分配部门」独立分组）；④ P0-V5 `code-shield` 任务报告抄送沿 `parent_id` 向上回溯最近非空主管（防环上限 16 层）；同步产出 [详细设计与任务分解文档](02-department-tree-tasks.md)。 |
 
 ---
 
@@ -299,14 +300,12 @@ auth:
 | **Q-2** | iData 有组织树接口但**不作为运行时全量同步数据源**；运行时同步严格登录驱动：「谁登录，就查谁的」，不做全量 Bootstrap |
 | **Q-3** | 存量无法与 iData 对齐的部门（如「BOT&TOP软件开发部」）**直接删除**；其用户下次登录自动重建归属，其仓库及 `code-pipeline`/`code-shield` 关联记录按 M-3 清理报告人工重新指派 |
 | **Q-4** | 部门负责人由 iData `org_manager_number` **自动覆盖**（接口已实测支持，样例 `org_manager_number: "00001683"`）；配合 `ManagerEmpNo` 感知主管变更，负责人未登录过本地系统时跳过并延后重试 |
+| **P0-V2** | iData `org_manager_number` 为空串/`null` 时**保持原 `leader_id` 不清空**，仅在非空且变更（或 `leader_id` 为空）时触发解析并幂等覆盖 |
+| **P0-V3** | M-3 离线映射字典采用**双模式**：迁移工具支持只读预检模式（`--mode=precheck`，不落库未登录部门）导出 75 部门映射草案 CSV，经人工复核后作为 `--mapping-csv` 输入 M-3 执行 |
+| **P0-V4** | `code-shield` 专项治理排行榜采用**树形聚合与逐级下钻**口径（按 `department_id` 主键聚合 + 子树上卷，可逐级展开子部门及下属仓库，`department_id IS NULL` 单列 `department_id=0` 的「未分配部门」分组） |
+| **P0-V5** | `code-shield` 任务报告抄送（`services/runner/notifier.go`）当直属部门 `LeaderID` 为空时，**沿 `parent_id` 向上回溯最近非空主管**（防环 + 最大深度 16 层，由 `depttree.ResolveNearestLeader` 统一提供） |
 
-遗留事项（P1/P2 开发前必须拍板）：
-
-- ~~**P0-V1** 抽样核实 `person_status` 语义~~ **已完成（v1.2）**
-- **P0-V2** 与接口方确认 `org_manager_number` 为空串/`null` 的含义（无负责人 or 数据缺失），决定 `leader_id` 是否允许被清空
-- **P0-V3** 确定 M-3 一次性离线比对字典来源（方案 A：迁移前一次性只读调用 iData 生成 75 部门映射清单，不落库未登录部门；方案 B：人工维护映射 CSV）
-- **P0-V4** 拍板 `code-shield` 专项治理排行榜树化聚合口径（固定按 L2 事业部/L3 部门聚合，或支持树形逐级下钻）及「未分配部门」独立分组展示方式
-- **P0-V5** 明确 `code-shield` 任务报告抄送（`services/runner/notifier.go`）：当 L4 直属部门 `LeaderID` 为空时，是否沿 `parent_id` 向上回溯最近的非空主管作为抄送人
+> 全部 P0 核实与拍板项已于 **v2.1** 完结，详细接口契约、任务分解与 TDD 验收矩阵见 [02-department-tree-tasks.md](02-department-tree-tasks.md)。
 
 ---
 
