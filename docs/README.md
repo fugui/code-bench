@@ -10,14 +10,16 @@
 code-bench/docs/
 ├── README.md                                             # 📖 本文档：文档中心索引与全景概览
 ├── 01-子系统微前端插件化开发接入指南.md                      # 🚀 架构手册：微前端动态联邦架构机制与接入规范总览
-└── 02-业务模块模板工程文档/                                # 🧩 实战指南（软链接至 code-template/docs）：从脚手架初始化到上线自检全流程
-    ├── README.md
-    ├── 01-快速开始与脚手架初始化.md
-    ├── 02-微前端契约与双模运行机制.md
-    ├── 03-后端开发与公共能力集成指南.md
-    ├── 04-前端组件复用与双模主题规范.md
-    ├── 05-联调构建与生产部署指南.md
-    └── 06-上线前自检清单与常见问题排查.md
+├── 02-业务模块模板工程文档/                                # 🧩 实战指南（软链接至 code-template/docs）：从脚手架初始化到上线自检全流程
+│   ├── README.md
+│   ├── 01-快速开始与脚手架初始化.md
+│   ├── 02-微前端契约与双模运行机制.md
+│   ├── 03-后端开发与公共能力集成指南.md
+│   ├── 04-前端组件复用与双模主题规范.md
+│   ├── 05-联调构建与生产部署指南.md
+│   └── 06-上线前自检清单与常见问题排查.md
+└── 05-adr/                                               # 📐 架构决策记录（Architecture Decision Records）
+    └── 01-arch-element-product-tier-and-metadata-extension.md  # ADR-01：架构元素四级层级演进与工程构建/职能域元数据扩展提案
 ```
 
 ---
@@ -34,6 +36,11 @@ code-bench/docs/
   * **3 分钟起步**：使用 `scripts/init-module.sh` 一键派生新模块并挂载至 CodeBench。
   * **全栈规范实战**：Go 后端表名前缀隔离、JWT/RBAC、操作审计 Diff、隔离测试库；React 前端 `@code/common` 组件矩阵与亮/暗双模 Design Tokens 规范。
   * **交付与排错**：单二进制 `go:embed` 打包、端口分配建议、上线前 15 项必过自检表与高频排障手册。
+
+### 3. `05-adr/`（架构决策记录 ADR）
+* **面向读者**：平台架构师、主数据与下游子系统研发负责人。
+* **核心内容**：
+  * [ADR-01: 架构元素四级层级演进（引入产品/系统层）与工程构建/职能域元数据扩展](./05-adr/01-arch-element-product-tier-and-metadata-extension.md)：明确在 `architecture_elements` 上引入顶层 `product`（产品/系统）层级，扩展 `build_dir` / `artifacts` / `fd_code` 元数据，规范 `code-archdoc` 与 `code-pipeline` 跨仓联动契约，并制定 `archinfo.xlsx` 六阶段幂等导入方案与工作量/风险评估。
 
 ---
 
