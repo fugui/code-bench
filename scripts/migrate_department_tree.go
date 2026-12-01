@@ -31,20 +31,24 @@ import (
 	"code-bench/models"
 	"code-common/backend/gormdb"
 	commonModels "code-common/backend/models"
+
+	"gorm.io/gorm"
 )
 
 func main() {
-	mode := flag.String("mode", "", "运行模式: m2 | precheck | m3 | verify | rollback")
+	mode := flag.String("mode", "", "运行模式: m2 | precheck | m3 | rebuild | verify | rollback")
 	cfgPath := flag.String("config", "config.yaml", "CodeBench 配置文件路径")
 	mappingCSV := flag.String("mapping-csv", "", "人工复核后的映射 CSV（m3 模式必填）")
 	outCSV := flag.String("out-csv", "./precheck_mapping.csv", "预检映射草案输出路径（precheck 模式）")
-	reportDir := flag.String("report-dir", "", "5 表清理报告与快照输出目录（m3 模式）")
-	snapshotPath := flag.String("snapshot", "", "M-3 生成的快照 JSON 路径（rollback 模式必填）")
-	dryRun := flag.Bool("dry-run", false, "预演模式：仅产出报告与快照，不修改数据库（m3 模式）")
+	reportDir := flag.String("report-dir", "", "5 表清理报告与快照输出目录（m3 / rebuild 模式）")
+	snapshotPath := flag.String("snapshot", "", "M-3 / Rebuild 生成的快照 JSON 路径（rollback 模式必填）")
+	dryRun := flag.Bool("dry-run", false, "预演模式：仅产出报告与快照，不修改数据库（m3 / rebuild 模式）")
+	concurrency := flag.Int("concurrency", 5, "全量重建模式并发调用 iData 协程数（rebuild 模式）")
+	qps := flag.Float64("qps", 10, "全量重建模式 iData 接口每秒请求上限，<=0 表示不限流（rebuild 模式）")
 	flag.Parse()
 
 	if strings.TrimSpace(*mode) == "" {
-		log.Fatalf("必须指定 --mode (m2 | precheck | m3 | verify | rollback)")
+		log.Fatalf("必须指定 --mode (m2 | precheck | m3 | rebuild | verify | rollback)")
 	}
 	if err := models.LoadConfig(*cfgPath); err != nil {
 		log.Fatalf("加载配置 %s 失败: %v", *cfgPath, err)
@@ -110,6 +114,41 @@ func main() {
 		}
 		log.Printf("[M-3] 完成 (dry_run=%v): 并入=%d, 删除=%d, 报告=%s, 快照=%s",
 			res.DryRun, res.MergedCount, res.DeletedCount, res.ReportCSVPath, res.SnapshotPath)
+
+	case deptmigrate.ModeRebuild:
+		cfg := models.AppConfig.Auth.OrgAuth
+		if !*dryRun && !cfg.Enabled {
+			log.Fatalf("[Rebuild] 必须先启用 auth.org_auth.enabled=true（如仅测试影响范围可加 --dry-run）")
+		}
+		syncFn := func(_ context.Context, targetDB *gorm.DB, u commonModels.User) (deptmigrate.UserSyncOutcome, error) {
+			res, err := handlers.SyncUserDepartmentWithDB(targetDB, cfg, u)
+			if err != nil {
+				return deptmigrate.UserSyncOutcome{}, err
+			}
+			if res == nil {
+				return deptmigrate.UserSyncOutcome{Synced: false, SkippedReason: "nil result"}, nil
+			}
+			return deptmigrate.UserSyncOutcome{
+				Synced:        res.Synced,
+				SkippedReason: res.SkippedReason,
+				NewDeptPath:   res.NewDeptPath,
+				DepartmentID:  res.DepartmentID,
+			}, nil
+		}
+		res, err := deptmigrate.RunRebuild(ctx, db, deptmigrate.RebuildOptions{
+			ReportDir:   *reportDir,
+			DryRun:      *dryRun,
+			Concurrency: *concurrency,
+			QPS:         *qps,
+		}, syncFn)
+		if err != nil {
+			log.Fatalf("[Rebuild] 执行失败: %v", err)
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		if !res.DryRun && res.Verify != nil && !res.Verify.Passed {
+			os.Exit(2)
+		}
 
 	case deptmigrate.ModeVerify:
 		rep, err := deptmigrate.RunVerify(db)

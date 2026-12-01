@@ -112,14 +112,17 @@ CREATE INDEX IF NOT EXISTS idx_users_id_path ON users (id_path text_pattern_ops)
 
 ## 5. 生产上线与回滚 Runbook
 
-1. **M-1（硬门禁先升全部二进制）**：按顺序发布 `code-pdm`、`code-pipeline`、`code-contract`、`code-shield`、`code-archdoc`，确认各服务健康启动；随后发布 `code-bench` 完成新字段 `AutoMigrate`（此时 `org_auth.enabled` 可先保持原值）。
-2. **M-2（索引改造）**：低峰窗口执行 `go run scripts/migrate_department_tree.go --mode=m2 --config=config.yaml`，删除旧 `idx_departments_name` 唯一索引并建树形 4 个新索引。
-3. **只读预检 & 人工复核**：执行 `--mode=precheck --out-csv=./precheck_mapping.csv` 导出存量部门映射草案（不落库未登录部门），由管理员核对 `ambiguous` / `unmatched` 行并微调 `action(merge/delete)`。
-4. **M-3 空跑预演 & 正式执行**：
-   - 先加 `--dry-run` 检查产出的 `cleanup_report.csv` 与 `snapshot.json`（核对 `managed_repositories` 与 `schedule_configs` 高优清单）；
-   - 确认无误后去掉 `--dry-run` 正式执行 `--mode=m3 --mapping-csv=./mapping_reviewed.csv --report-dir=./dept_migrate_artifacts/`。
-5. **M-6 验证与放量**：
-   - 执行 `--mode=verify` 确认 `passed: true`；
-   - 开启 `auth.org_auth.enabled: true` 重启 `code-bench`，触发 1 个用户 `POST /api/users/:id/sync-department` 验证多级链、Leader 解析与前端 `<DepartmentTreeSelect>`；
-   - 重启 `code-shield`/`code-pipeline`/`code-contract`/`code-pdm`/`code-archdoc`，确认无服务重建旧唯一索引。
-6. **紧急回滚**：若 M-3 后发现映射有误，立即执行 `--mode=rollback --snapshot=./dept_migrate_artifacts/snapshot.json` 在单事务内恢复全部 6 张表状态。
+1. **M-1（硬门禁先升全部二进制）**：按顺序发布 `code-pdm`、`code-pipeline`、`code-contract`、`code-shield`、`code-archdoc`，确认各服务健康启动；随后发布 `code-bench` 完成新字段 `AutoMigrate`。
+2. **推荐方式 — 一站式全量重建（`--mode=rebuild`）**：
+   - 先启用 `config.yaml` 中的 `auth.org_auth.enabled: true`（可先保持 `sync_on_login: false` 进行离线预演）；
+   - **预演影响范围**：
+     `go run scripts/migrate_department_tree.go --mode=rebuild --config=config.yaml --dry-run --report-dir=./dept_migrate_artifacts/`
+     检查产出的 `cleanup_report.csv`（含待重配置 `schedule_configs` 清单）与 `snapshot.json`；
+   - **正式执行（自动串联：备份快照 -> M-2 清索引重建 -> 清空旧部门与 5 表旧引用 -> 全量用户查 iData 重建部门树与负责人 -> 按 `owner_id` 自动回填 `repositories`/`managed_repositories` -> 自动 `verify`）**：
+     `go run scripts/migrate_department_tree.go --mode=rebuild --config=config.yaml --concurrency=5 --qps=10 --report-dir=./dept_migrate_artifacts/`
+3. **备选方式 — 分步精细迁移（`m2` -> `precheck` -> 人工复核 -> `m3` -> `verify`）**：
+   - 仅当需保留未登录用户原手工部门且按映射 CSV 合并时使用：`--mode=m2` -> `--mode=precheck --out-csv=./precheck_mapping.csv` -> 复核后 `--mode=m3 --mapping-csv=... [--dry-run]` -> `--mode=verify`。
+4. **放量与服务重启校验**：
+   - 检查输出报告 `verify.passed == true`，并对 `cleanup_report.csv` 中因负责人无部门而留空的仓库与被清空的 `schedule_configs(team)` 在管理后台补全配置；
+   - 开启 `sync_on_login: true`（或配置默认值），重启 `code-shield`/`code-pipeline`/`code-contract`/`code-pdm`/`code-archdoc` 验证零索引回弹。
+5. **紧急回滚**：若迁移后发现异常，立即执行 `go run scripts/migrate_department_tree.go --mode=rollback --config=config.yaml --snapshot=./dept_migrate_artifacts/snapshot.json` 在单事务内恢复全部 6 张表状态。

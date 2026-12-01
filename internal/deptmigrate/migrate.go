@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"code-bench/database"
@@ -909,7 +910,478 @@ func RunVerify(db *gorm.DB) (*VerifyReport, error) {
 	return report, nil
 }
 
-// RunRollback 从 M-3 备份快照文件恢复部门记录与 5 张关联表的原始引用。
+type managedRepoOwnerRow struct {
+	ID           uint   `gorm:"column:id"`
+	Name         string `gorm:"column:name"`
+	OwnerID      uint   `gorm:"column:owner_id"`
+	DepartmentID *uint  `gorm:"column:department_id"`
+}
+
+// RunRebuild 一站式重建模式：备份快照 -> 索引重建(M-2) -> 清空5表旧部门与departments -> 全量用户调iData重建 -> 按owner_id回填仓库 -> 自动Verify。
+func RunRebuild(ctx context.Context, db *gorm.DB, opts RebuildOptions, syncFn UserSyncFunc) (*RebuildResult, error) {
+	if db == nil {
+		return nil, fmt.Errorf("db is nil")
+	}
+	if syncFn == nil {
+		return nil, fmt.Errorf("syncFn is nil")
+	}
+	if strings.TrimSpace(opts.ReportDir) == "" {
+		opts.ReportDir = filepath.Join(".", "dept_migrate_artifacts", "rebuild-"+time.Now().Format("20060102-150405"))
+	}
+
+	// 1. 采集全量快照（供一键回滚）
+	var allDepts []commonModels.Department
+	if err := db.WithContext(ctx).Order("id ASC").Find(&allDepts).Error; err != nil {
+		return nil, fmt.Errorf("load departments: %w", err)
+	}
+	deptNameByID := make(map[uint]string, len(allDepts))
+	for _, d := range allDepts {
+		deptNameByID[d.ID] = d.Name
+	}
+
+	var allUsers []commonModels.User
+	if err := db.WithContext(ctx).Order("id ASC").Find(&allUsers).Error; err != nil {
+		return nil, fmt.Errorf("load users: %w", err)
+	}
+
+	var allRepos []commonModels.Repository
+	if err := db.WithContext(ctx).Order("id ASC").Find(&allRepos).Error; err != nil {
+		return nil, fmt.Errorf("load repositories: %w", err)
+	}
+
+	snap := Snapshot{
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		FullReplace: true,
+		Departments: allDepts,
+	}
+	for _, u := range allUsers {
+		snap.Users = append(snap.Users, SnapshotUser{
+			ID:           u.ID,
+			DepartmentID: u.DepartmentID,
+			IDPath:       u.IDPath,
+			DeptPath:     u.DeptPath,
+		})
+	}
+	for _, r := range allRepos {
+		snap.Repositories = append(snap.Repositories, SnapshotRepo{
+			ID:           r.ID,
+			DepartmentID: r.DepartmentID,
+		})
+	}
+
+	var mgRepos []managedRepoOwnerRow
+	hasManagedRepos := db.Migrator().HasTable("managed_repositories")
+	hasManagedRepoOwner := hasManagedRepos && db.Migrator().HasColumn("managed_repositories", "owner_id")
+	if hasManagedRepos {
+		cols := "id, name, department_id"
+		if hasManagedRepoOwner {
+			cols = "id, name, owner_id, department_id"
+		}
+		if err := db.WithContext(ctx).Table("managed_repositories").Select(cols).Order("id ASC").Scan(&mgRepos).Error; err != nil {
+			return nil, fmt.Errorf("load managed_repositories: %w", err)
+		}
+		for _, mr := range mgRepos {
+			snap.ManagedRepositories = append(snap.ManagedRepositories, SnapshotManagedRepo{
+				ID:           mr.ID,
+				DepartmentID: mr.DepartmentID,
+			})
+		}
+	}
+
+	var approvals []managedApprovalRow
+	hasApprovals := db.Migrator().HasTable("managed_repo_approvals")
+	if hasApprovals {
+		if err := db.WithContext(ctx).Table("managed_repo_approvals").
+			Select("id, repo_name, status, department_id").
+			Order("id ASC").
+			Scan(&approvals).Error; err != nil {
+			return nil, fmt.Errorf("load managed_repo_approvals: %w", err)
+		}
+		for _, ap := range approvals {
+			snap.ManagedApprovals = append(snap.ManagedApprovals, SnapshotApproval{
+				ID:           ap.ID,
+				DepartmentID: ap.DepartmentID,
+			})
+		}
+	}
+
+	var schedules []scheduleConfigRow
+	hasSchedules := db.Migrator().HasTable("schedule_configs")
+	if hasSchedules {
+		if err := db.WithContext(ctx).Table("schedule_configs").
+			Select("id, name, target_mode, target_values").
+			Where("target_mode = ?", "team").
+			Order("id ASC").
+			Scan(&schedules).Error; err != nil {
+			return nil, fmt.Errorf("load schedule_configs: %w", err)
+		}
+		for _, sc := range schedules {
+			snap.ScheduleConfigs = append(snap.ScheduleConfigs, SnapshotSchedule{
+				ID:           sc.ID,
+				TargetValues: sc.TargetValues,
+			})
+		}
+	}
+
+	if err := os.MkdirAll(opts.ReportDir, 0755); err != nil {
+		return nil, fmt.Errorf("create report dir: %w", err)
+	}
+	snapshotPath := filepath.Join(opts.ReportDir, "snapshot.json")
+	if err := writeSnapshotJSON(snapshotPath, snap); err != nil {
+		return nil, err
+	}
+
+	reportRows := make([]CleanupReportRow, 0)
+	reportPath := filepath.Join(opts.ReportDir, "cleanup_report.csv")
+
+	if opts.DryRun {
+		for _, d := range allDepts {
+			reportRows = append(reportRows, CleanupReportRow{
+				SourceTable:       "departments",
+				RecordID:          d.ID,
+				RecordName:        d.Name,
+				OldDepartmentID:   strconv.FormatUint(uint64(d.ID), 10),
+				OldDepartmentName: d.Name,
+				Status:            "planned",
+				Action:            "待清空并由iData重建",
+			})
+		}
+		for _, u := range allUsers {
+			reportRows = append(reportRows, CleanupReportRow{
+				SourceTable:       "users",
+				RecordID:          u.ID,
+				RecordName:        formatUserDisplayName(u),
+				OldDepartmentID:   optUintStr(u.DepartmentID),
+				OldDepartmentName: deptNameByIDPtr(deptNameByID, u.DepartmentID),
+				Status:            "planned",
+				Action:            "待调用iData重写部门",
+			})
+		}
+		for _, r := range allRepos {
+			reportRows = append(reportRows, CleanupReportRow{
+				SourceTable:       "repositories",
+				RecordID:          r.ID,
+				RecordName:        r.Name,
+				OldDepartmentID:   optUintStr(r.DepartmentID),
+				OldDepartmentName: deptNameByIDPtr(deptNameByID, r.DepartmentID),
+				Status:            "planned",
+				Action:            "待按owner_id回填",
+			})
+		}
+		for _, mr := range mgRepos {
+			reportRows = append(reportRows, CleanupReportRow{
+				SourceTable:       "managed_repositories",
+				RecordID:          mr.ID,
+				RecordName:        mr.Name,
+				OldDepartmentID:   optUintStr(mr.DepartmentID),
+				OldDepartmentName: deptNameByIDPtr(deptNameByID, mr.DepartmentID),
+				Status:            "planned",
+				Action:            "待按owner_id回填",
+			})
+		}
+		for _, ap := range approvals {
+			if ap.DepartmentID != nil {
+				reportRows = append(reportRows, CleanupReportRow{
+					SourceTable:       "managed_repo_approvals",
+					RecordID:          ap.ID,
+					RecordName:        ap.RepoName,
+					OldDepartmentID:   optUintStr(ap.DepartmentID),
+					OldDepartmentName: deptNameByIDPtr(deptNameByID, ap.DepartmentID),
+					Status:            fallbackStr(ap.Status, "unknown"),
+					Action:            "待置NULL",
+				})
+			}
+		}
+		for _, sc := range schedules {
+			if ids, ok := parseUintJSONArray(sc.TargetValues); ok && len(ids) > 0 {
+				reportRows = append(reportRows, CleanupReportRow{
+					SourceTable:       "schedule_configs",
+					RecordID:          sc.ID,
+					RecordName:        sc.Name,
+					OldDepartmentID:   joinUints(ids),
+					OldDepartmentName: joinDeptNames(deptNameByID, ids),
+					Status:            "high_priority_reconfig",
+					Action:            "待清空失效部门ID",
+				})
+			}
+		}
+		if err := WriteCleanupReportCSV(reportPath, reportRows); err != nil {
+			return nil, err
+		}
+		return &RebuildResult{
+			DryRun:        true,
+			SnapshotPath:  snapshotPath,
+			ReportCSVPath: reportPath,
+			TotalUsers:    len(allUsers),
+		}, nil
+	}
+
+	// 2. 执行 M-2 索引清理与树形索引重建
+	if err := RunM2(db); err != nil {
+		return nil, err
+	}
+
+	// 3. 在单事务内清空 5 张关联表的旧部门引用及全部存量部门
+	clearedSchedules := 0
+	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&commonModels.User{}).Where("1 = 1").Updates(map[string]any{
+			"department_id": nil,
+			"id_path":       "",
+			"dept_path":     "",
+		}).Error; err != nil {
+			return fmt.Errorf("clear users.department_id: %w", err)
+		}
+
+		if err := tx.Model(&commonModels.Repository{}).Where("1 = 1").Update("department_id", nil).Error; err != nil {
+			return fmt.Errorf("clear repositories.department_id: %w", err)
+		}
+
+		if hasManagedRepos {
+			if err := tx.Table("managed_repositories").Where("1 = 1").Update("department_id", nil).Error; err != nil {
+				return fmt.Errorf("clear managed_repositories.department_id: %w", err)
+			}
+		}
+
+		if hasApprovals {
+			if err := tx.Table("managed_repo_approvals").Where("1 = 1").Update("department_id", nil).Error; err != nil {
+				return fmt.Errorf("clear managed_repo_approvals.department_id: %w", err)
+			}
+			for _, ap := range approvals {
+				if ap.DepartmentID != nil {
+					reportRows = append(reportRows, CleanupReportRow{
+						SourceTable:       "managed_repo_approvals",
+						RecordID:          ap.ID,
+						RecordName:        ap.RepoName,
+						OldDepartmentID:   optUintStr(ap.DepartmentID),
+						OldDepartmentName: deptNameByIDPtr(deptNameByID, ap.DepartmentID),
+						Status:            fallbackStr(ap.Status, "unknown"),
+						Action:            "置NULL",
+					})
+				}
+			}
+		}
+
+		if hasSchedules {
+			for _, sc := range schedules {
+				ids, ok := parseUintJSONArray(sc.TargetValues)
+				if !ok || len(ids) == 0 {
+					continue
+				}
+				if err := tx.Table("schedule_configs").Where("id = ?", sc.ID).Update("target_values", "[]").Error; err != nil {
+					return fmt.Errorf("clear schedule_configs %d: %w", sc.ID, err)
+				}
+				clearedSchedules++
+				reportRows = append(reportRows, CleanupReportRow{
+					SourceTable:       "schedule_configs",
+					RecordID:          sc.ID,
+					RecordName:        sc.Name,
+					OldDepartmentID:   joinUints(ids),
+					OldDepartmentName: joinDeptNames(deptNameByID, ids),
+					Status:            "high_priority_reconfig",
+					Action:            "清空失效部门ID",
+				})
+			}
+		}
+
+		if err := tx.Where("1 = 1").Delete(&commonModels.Department{}).Error; err != nil {
+			return fmt.Errorf("clear departments: %w", err)
+		}
+		for _, d := range allDepts {
+			reportRows = append(reportRows, CleanupReportRow{
+				SourceTable:       "departments",
+				RecordID:          d.ID,
+				RecordName:        d.Name,
+				OldDepartmentID:   strconv.FormatUint(uint64(d.ID), 10),
+				OldDepartmentName: d.Name,
+				Status:            "cleared",
+				Action:            "清理旧部门",
+			})
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	// 4. 全量用户并发（限流）调用 iData API 重建部门树与用户归属
+	workers := opts.Concurrency
+	if workers <= 0 {
+		workers = 5
+	}
+	if db.Dialector.Name() == "sqlite" && workers > 1 {
+		// SQLite 内存库并发写锁易冲突，单协程串行执行
+		workers = 1
+	}
+
+	var rateCh <-chan time.Time
+	var ticker *time.Ticker
+	if opts.QPS > 0 {
+		interval := time.Duration(float64(time.Second) / opts.QPS)
+		if interval > 0 {
+			ticker = time.NewTicker(interval)
+			defer ticker.Stop()
+			rateCh = ticker.C
+		}
+	}
+
+	jobs := make(chan commonModels.User)
+	var (
+		wg           sync.WaitGroup
+		mu           sync.Mutex
+		syncedUsers  int
+		skippedUsers int
+		failedUsers  int
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for u := range jobs {
+				if rateCh != nil {
+					select {
+					case <-ctx.Done():
+						return
+					case <-rateCh:
+					}
+				}
+				out, err := syncFn(ctx, db, u)
+				mu.Lock()
+				if err != nil {
+					failedUsers++
+					reportRows = append(reportRows, CleanupReportRow{
+						SourceTable:       "users",
+						RecordID:          u.ID,
+						RecordName:        formatUserDisplayName(u),
+						OldDepartmentID:   optUintStr(u.DepartmentID),
+						OldDepartmentName: deptNameByIDPtr(deptNameByID, u.DepartmentID),
+						Status:            "sync_error",
+						Action:            err.Error(),
+					})
+				} else if !out.Synced {
+					skippedUsers++
+					reportRows = append(reportRows, CleanupReportRow{
+						SourceTable:       "users",
+						RecordID:          u.ID,
+						RecordName:        formatUserDisplayName(u),
+						OldDepartmentID:   optUintStr(u.DepartmentID),
+						OldDepartmentName: deptNameByIDPtr(deptNameByID, u.DepartmentID),
+						Status:            fallbackStr(out.SkippedReason, "skipped"),
+						Action:            "未重建归属(留空)",
+					})
+				} else {
+					syncedUsers++
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+
+	for _, u := range allUsers {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return nil, ctx.Err()
+		case jobs <- u:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	// 5. 按责任人 owner_id 同步后的新部门自动回填 repositories 与 managed_repositories
+	var refreshedUsers []commonModels.User
+	if err := db.WithContext(ctx).Select("id, department_id").Find(&refreshedUsers).Error; err != nil {
+		return nil, fmt.Errorf("reload users for repo rebind: %w", err)
+	}
+	ownerDept := make(map[uint]*uint, len(refreshedUsers))
+	for _, u := range refreshedUsers {
+		if u.DepartmentID != nil && *u.DepartmentID > 0 {
+			id := *u.DepartmentID
+			ownerDept[u.ID] = &id
+		}
+	}
+
+	var reboundRepos, unassignedRepos int
+	var reboundManagedRepos, unassignedManagedRepos int
+	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, r := range allRepos {
+			if newDeptID := ownerDept[r.OwnerID]; newDeptID != nil {
+				if err := tx.Model(&commonModels.Repository{}).Where("id = ?", r.ID).
+					Update("department_id", *newDeptID).Error; err != nil {
+					return fmt.Errorf("rebind repository %d: %w", r.ID, err)
+				}
+				reboundRepos++
+			} else {
+				unassignedRepos++
+				reportRows = append(reportRows, CleanupReportRow{
+					SourceTable:       "repositories",
+					RecordID:          r.ID,
+					RecordName:        r.Name,
+					OldDepartmentID:   optUintStr(r.DepartmentID),
+					OldDepartmentName: deptNameByIDPtr(deptNameByID, r.DepartmentID),
+					Status:            "owner_unassigned",
+					Action:            "留空待人工指派",
+				})
+			}
+		}
+
+		if hasManagedRepos {
+			for _, mr := range mgRepos {
+				var newDeptID *uint
+				if hasManagedRepoOwner {
+					newDeptID = ownerDept[mr.OwnerID]
+				}
+				if newDeptID != nil {
+					if err := tx.Table("managed_repositories").Where("id = ?", mr.ID).
+						Update("department_id", *newDeptID).Error; err != nil {
+						return fmt.Errorf("rebind managed_repository %d: %w", mr.ID, err)
+					}
+					reboundManagedRepos++
+				} else {
+					unassignedManagedRepos++
+					reportRows = append(reportRows, CleanupReportRow{
+						SourceTable:       "managed_repositories",
+						RecordID:          mr.ID,
+						RecordName:        mr.Name,
+						OldDepartmentID:   optUintStr(mr.DepartmentID),
+						OldDepartmentName: deptNameByIDPtr(deptNameByID, mr.DepartmentID),
+						Status:            "impact:has_department",
+						Action:            "留空待人工指派",
+					})
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if err := WriteCleanupReportCSV(reportPath, reportRows); err != nil {
+		return nil, err
+	}
+
+	verifyRep, err := RunVerify(db)
+	if err != nil {
+		return nil, err
+	}
+
+	return &RebuildResult{
+		DryRun:                 false,
+		SnapshotPath:           snapshotPath,
+		ReportCSVPath:          reportPath,
+		TotalUsers:             len(allUsers),
+		SyncedUsers:            syncedUsers,
+		SkippedUsers:           skippedUsers,
+		FailedUsers:            failedUsers,
+		ReboundRepos:           reboundRepos,
+		UnassignedRepos:        unassignedRepos,
+		ReboundManagedRepos:    reboundManagedRepos,
+		UnassignedManagedRepos: unassignedManagedRepos,
+		ClearedSchedules:       clearedSchedules,
+		Verify:                 verifyRep,
+	}, nil
+}
+
+// RunRollback 从 M-3 / Rebuild 备份快照文件恢复部门记录与 5 张关联表的原始引用。
 func RunRollback(db *gorm.DB, snapshotPath string) error {
 	if db == nil {
 		return fmt.Errorf("db is nil")
@@ -924,8 +1396,32 @@ func RunRollback(db *gorm.DB, snapshotPath string) error {
 	}
 
 	return db.Transaction(func(tx *gorm.DB) error {
-		// 1. 删除 M-3 新创建的祖先节点（若存在）
-		if len(snap.CreatedAncestors) > 0 {
+		if snap.FullReplace {
+			if err := tx.Model(&commonModels.User{}).Where("1 = 1").Updates(map[string]any{
+				"department_id": nil,
+				"id_path":       "",
+				"dept_path":     "",
+			}).Error; err != nil {
+				return fmt.Errorf("reset users before full rollback: %w", err)
+			}
+			if err := tx.Model(&commonModels.Repository{}).Where("1 = 1").Update("department_id", nil).Error; err != nil {
+				return fmt.Errorf("reset repositories before full rollback: %w", err)
+			}
+			if tx.Migrator().HasTable("managed_repositories") {
+				if err := tx.Table("managed_repositories").Where("1 = 1").Update("department_id", nil).Error; err != nil {
+					return fmt.Errorf("reset managed_repositories before full rollback: %w", err)
+				}
+			}
+			if tx.Migrator().HasTable("managed_repo_approvals") {
+				if err := tx.Table("managed_repo_approvals").Where("1 = 1").Update("department_id", nil).Error; err != nil {
+					return fmt.Errorf("reset managed_repo_approvals before full rollback: %w", err)
+				}
+			}
+			if err := tx.Where("1 = 1").Delete(&commonModels.Department{}).Error; err != nil {
+				return fmt.Errorf("clear rebuilt departments: %w", err)
+			}
+		} else if len(snap.CreatedAncestors) > 0 {
+			// 删除 M-3 新创建的祖先节点（若存在）
 			if err := tx.Where("id IN ?", snap.CreatedAncestors).Delete(&commonModels.Department{}).Error; err != nil {
 				return fmt.Errorf("remove created ancestors: %w", err)
 			}
@@ -950,6 +1446,9 @@ func RunRollback(db *gorm.DB, snapshotPath string) error {
 					return fmt.Errorf("restore updated dept %d: %w", d.ID, err)
 				}
 			}
+		}
+		if tx.Dialector.Name() == "postgres" {
+			_ = tx.Exec(`SELECT setval(pg_get_serial_sequence('departments', 'id'), COALESCE((SELECT MAX(id) FROM departments), 1))`).Error
 		}
 
 		// 3. 恢复 users / repositories / managed_repositories / managed_repo_approvals / schedule_configs
@@ -1084,4 +1583,43 @@ func boolStatus(ok bool, yes, no string) string {
 		return yes
 	}
 	return no
+}
+
+func formatUserDisplayName(u commonModels.User) string {
+	if strings.TrimSpace(u.Email) != "" && strings.TrimSpace(u.Name) != "" {
+		return fmt.Sprintf("%s (%s)", u.Name, u.Email)
+	}
+	if strings.TrimSpace(u.Name) != "" {
+		return u.Name
+	}
+	if strings.TrimSpace(u.Email) != "" {
+		return u.Email
+	}
+	return u.Username
+}
+
+func optUintStr(v *uint) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatUint(uint64(*v), 10)
+}
+
+func deptNameByIDPtr(names map[uint]string, id *uint) string {
+	if id == nil {
+		return ""
+	}
+	return names[*id]
+}
+
+func joinDeptNames(names map[uint]string, ids []uint) string {
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if n := names[id]; n != "" {
+			parts = append(parts, n)
+		} else {
+			parts = append(parts, strconv.FormatUint(uint64(id), 10))
+		}
+	}
+	return strings.Join(parts, ";")
 }

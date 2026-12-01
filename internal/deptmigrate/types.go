@@ -4,6 +4,8 @@ import (
 	"context"
 
 	commonModels "code-common/backend/models"
+
+	"gorm.io/gorm"
 )
 
 // Mode 表示迁移脚本支持的运行模式。
@@ -13,6 +15,7 @@ const (
 	ModeM2       Mode = "m2"
 	ModePrecheck Mode = "precheck"
 	ModeM3       Mode = "m3"
+	ModeRebuild  Mode = "rebuild"
 	ModeVerify   Mode = "verify"
 	ModeRollback Mode = "rollback"
 )
@@ -76,9 +79,10 @@ type VerifyReport struct {
 	UnassignedRepos int64    `json:"unassigned_repos"`
 }
 
-// Snapshot 保存 M-3 修改前涉及的全量状态，用于一键 rollback。
+// Snapshot 保存 M-3 / Rebuild 修改前涉及的全量状态，用于一键 rollback。
 type Snapshot struct {
 	CreatedAt           string                    `json:"created_at"`
+	FullReplace         bool                      `json:"full_replace,omitempty"`
 	CreatedAncestors    []uint                    `json:"created_ancestors"`
 	Departments         []commonModels.Department `json:"departments"`
 	Users               []SnapshotUser            `json:"users"`
@@ -86,6 +90,42 @@ type Snapshot struct {
 	ManagedRepositories []SnapshotManagedRepo     `json:"managed_repositories"`
 	ManagedApprovals    []SnapshotApproval        `json:"managed_repo_approvals"`
 	ScheduleConfigs     []SnapshotSchedule        `json:"schedule_configs"`
+}
+
+// UserSyncOutcome 描述全量重建中单用户调 iData 同步的结果。
+type UserSyncOutcome struct {
+	Synced        bool
+	SkippedReason string
+	NewDeptPath   string
+	DepartmentID  *uint
+}
+
+// UserSyncFunc 注入单个用户的同步执行函数（CLI 接入 handlers.SyncUserDepartmentWithDB）。
+type UserSyncFunc func(ctx context.Context, db *gorm.DB, user commonModels.User) (UserSyncOutcome, error)
+
+// RebuildOptions 控制 rebuild 一站式重建模式。
+type RebuildOptions struct {
+	ReportDir   string
+	DryRun      bool
+	Concurrency int
+	QPS         float64
+}
+
+// RebuildResult 汇总 rebuild 模式的产物、同步统计与对账结果。
+type RebuildResult struct {
+	DryRun                 bool
+	SnapshotPath           string
+	ReportCSVPath          string
+	TotalUsers             int
+	SyncedUsers            int
+	SkippedUsers           int
+	FailedUsers            int
+	ReboundRepos           int
+	UnassignedRepos        int
+	ReboundManagedRepos    int
+	UnassignedManagedRepos int
+	ClearedSchedules       int
+	Verify                 *VerifyReport
 }
 
 type SnapshotUser struct {

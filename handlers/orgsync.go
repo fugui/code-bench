@@ -561,6 +561,15 @@ func equalUintPtr(a, b *uint) bool {
 	return *a == *b
 }
 
+// SyncUserDepartmentWithDB 供离线迁移工具（--mode=rebuild）复用与 SSO 登录一致的 iData 多级同步与主管解析逻辑。
+func SyncUserDepartmentWithDB(db *gorm.DB, cfg models.OrgAuthConfig, user models.User) (*OrgSyncResult, error) {
+	uniqueID := ""
+	if user.UniqueID != nil {
+		uniqueID = *user.UniqueID
+	}
+	return syncUserDepartmentWithConfig(db, cfg, user.ID, user.EmployeeID, uniqueID, user.Email, true)
+}
+
 // SyncUserDepartment 管理员单用户触发一次 iData 组织同步（POST /api/users/:id/sync-department）。
 func SyncUserDepartment(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))

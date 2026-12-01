@@ -20,6 +20,7 @@ import (
 type testManagedRepo struct {
 	ID           uint   `gorm:"primaryKey"`
 	Name         string `gorm:"not null;default:''"`
+	OwnerID      uint   `gorm:"index"`
 	DepartmentID *uint  `gorm:"index"`
 }
 
@@ -336,4 +337,186 @@ func TestM3_MergeAndDeleteFiveTables_ThenVerifyAndRollback(t *testing.T) {
 
 	require.NoError(t, db.First(&schedAfter, 401).Error)
 	assert.Equal(t, "[10, 20]", schedAfter.TargetValues)
+}
+
+func TestRebuild_DryRunDoesNotMutateDB(t *testing.T) {
+	db := setupMigrateTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.Create(&commonModels.Department{ID: 1, Name: "旧部门"}).Error)
+	u := commonModels.User{Username: "u_dry", Email: "u_dry@example.com", Name: "干跑用户", DepartmentID: uintPtr(1)}
+	require.NoError(t, db.Create(&u).Error)
+	r := commonModels.Repository{ID: 10, Name: "repo-dry", URL: "git@example.com:dry.git", OwnerID: u.ID, DepartmentID: uintPtr(1)}
+	require.NoError(t, db.Create(&r).Error)
+
+	called := false
+	res, err := RunRebuild(ctx, db, RebuildOptions{
+		ReportDir: filepath.Join(t.TempDir(), "rebuild_dry"),
+		DryRun:    true,
+	}, func(_ context.Context, _ *gorm.DB, _ commonModels.User) (UserSyncOutcome, error) {
+		called = true
+		return UserSyncOutcome{}, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, called)
+	assert.True(t, res.DryRun)
+	assert.FileExists(t, res.SnapshotPath)
+	assert.FileExists(t, res.ReportCSVPath)
+
+	var deptCnt int64
+	require.NoError(t, db.Model(&commonModels.Department{}).Count(&deptCnt).Error)
+	assert.Equal(t, int64(1), deptCnt)
+}
+
+func TestRebuild_FullLifecycle_RebindByOwner_VerifyAndRollback(t *testing.T) {
+	db := setupMigrateTestDB(t)
+	ctx := context.Background()
+
+	// 旧部门与 6 张表原始数据
+	require.NoError(t, db.Create(&commonModels.Department{ID: 5, Name: "老平台部"}).Error)
+	require.NoError(t, db.Create(&commonModels.Department{ID: 6, Name: "已撤销部"}).Error)
+
+	uOwnerMatched := commonModels.User{ID: 101, Username: "owner_ok", Email: "ok@example.com", EmployeeID: "001", Name: "研发负责人", DepartmentID: uintPtr(5)}
+	uSkipped := commonModels.User{ID: 102, Username: "owner_skip", Email: "skip@example.com", EmployeeID: "002", Name: "外部协作者", DepartmentID: uintPtr(6)}
+	uFailed := commonModels.User{ID: 103, Username: "owner_err", Email: "err@example.com", EmployeeID: "003", Name: "异常用户", DepartmentID: uintPtr(6)}
+	require.NoError(t, db.Create(&uOwnerMatched).Error)
+	require.NoError(t, db.Create(&uSkipped).Error)
+	require.NoError(t, db.Create(&uFailed).Error)
+
+	rMatched := commonModels.Repository{ID: 201, Name: "core-service", URL: "git@example.com:core.git", OwnerID: 101, DepartmentID: uintPtr(5)}
+	rUnassigned := commonModels.Repository{ID: 202, Name: "orphan-service", URL: "git@example.com:orphan.git", OwnerID: 102, DepartmentID: uintPtr(6)}
+	require.NoError(t, db.Create(&rMatched).Error)
+	require.NoError(t, db.Create(&rUnassigned).Error)
+
+	mgMatched := testManagedRepo{ID: 301, Name: "mg-core", OwnerID: 101, DepartmentID: uintPtr(5)}
+	mgUnassigned := testManagedRepo{ID: 302, Name: "mg-orphan", OwnerID: 102, DepartmentID: uintPtr(6)}
+	require.NoError(t, db.Create(&mgMatched).Error)
+	require.NoError(t, db.Create(&mgUnassigned).Error)
+
+	mgAppr := testManagedApproval{ID: 401, RepoName: "pending-repo", Status: "pending", DepartmentID: uintPtr(5)}
+	require.NoError(t, db.Create(&mgAppr).Error)
+
+	sched := testScheduleConfig{ID: 501, Name: "team-scan", TargetMode: "team", TargetValues: "[5, 6]"}
+	require.NoError(t, db.Create(&sched).Error)
+
+	res, err := RunRebuild(ctx, db, RebuildOptions{
+		ReportDir:   filepath.Join(t.TempDir(), "rebuild_run"),
+		DryRun:      false,
+		Concurrency: 2,
+		QPS:         0,
+	}, func(_ context.Context, targetDB *gorm.DB, u commonModels.User) (UserSyncOutcome, error) {
+		switch u.ID {
+		case 101:
+			root := commonModels.Department{Name: "新研发中心", DeptCode: "NEW_ROOT", Level: 0, DeptPath: "新研发中心", ExtSource: "idata"}
+			if err := targetDB.Create(&root).Error; err != nil {
+				return UserSyncOutcome{}, err
+			}
+			root.IDPath = "/" + stringUint(root.ID) + "/"
+			_ = targetDB.Save(&root).Error
+
+			leaf := commonModels.Department{Name: "核心平台组", DeptCode: "NEW_LEAF", ParentID: &root.ID, Level: 1, DeptPath: "新研发中心/核心平台组", ExtSource: "idata"}
+			if err := targetDB.Create(&leaf).Error; err != nil {
+				return UserSyncOutcome{}, err
+			}
+			leaf.IDPath = root.IDPath + stringUint(leaf.ID) + "/"
+			_ = targetDB.Save(&leaf).Error
+
+			if err := targetDB.Model(&commonModels.User{}).Where("id = ?", u.ID).Updates(map[string]any{
+				"department_id": leaf.ID,
+				"id_path":       leaf.IDPath,
+				"dept_path":     leaf.DeptPath,
+			}).Error; err != nil {
+				return UserSyncOutcome{}, err
+			}
+			return UserSyncOutcome{Synced: true, NewDeptPath: leaf.DeptPath, DepartmentID: &leaf.ID}, nil
+		case 102:
+			return UserSyncOutcome{Synced: false, SkippedReason: "idata returned 0 records"}, nil
+		default:
+			return UserSyncOutcome{}, assert.AnError
+		}
+	})
+	require.NoError(t, err)
+	assert.False(t, res.DryRun)
+	assert.Equal(t, 3, res.TotalUsers)
+	assert.Equal(t, 1, res.SyncedUsers)
+	assert.Equal(t, 1, res.SkippedUsers)
+	assert.Equal(t, 1, res.FailedUsers)
+	assert.Equal(t, 1, res.ReboundRepos)
+	assert.Equal(t, 1, res.UnassignedRepos)
+	assert.Equal(t, 1, res.ReboundManagedRepos)
+	assert.Equal(t, 1, res.UnassignedManagedRepos)
+	assert.Equal(t, 1, res.ClearedSchedules)
+	require.NotNil(t, res.Verify)
+	assert.True(t, res.Verify.Passed, "verify issues: %v", res.Verify.Issues)
+
+	// 验证 old dept 5 / 6 已被清除，新叶部门绑定给 owner 101 及其名下仓库
+	var u101 commonModels.User
+	require.NoError(t, db.First(&u101, 101).Error)
+	require.NotNil(t, u101.DepartmentID)
+	assert.Equal(t, "新研发中心/核心平台组", u101.DeptPath)
+
+	var r201, r202 commonModels.Repository
+	require.NoError(t, db.First(&r201, 201).Error)
+	require.NoError(t, db.First(&r202, 202).Error)
+	require.NotNil(t, r201.DepartmentID)
+	assert.Equal(t, *u101.DepartmentID, *r201.DepartmentID)
+	assert.Nil(t, r202.DepartmentID)
+
+	var mr301, mr302 testManagedRepo
+	require.NoError(t, db.First(&mr301, 301).Error)
+	require.NoError(t, db.First(&mr302, 302).Error)
+	require.NotNil(t, mr301.DepartmentID)
+	assert.Equal(t, *u101.DepartmentID, *mr301.DepartmentID)
+	assert.Nil(t, mr302.DepartmentID)
+
+	var ap401 testManagedApproval
+	require.NoError(t, db.First(&ap401, 401).Error)
+	assert.Nil(t, ap401.DepartmentID)
+
+	var sc501 testScheduleConfig
+	require.NoError(t, db.First(&sc501, 501).Error)
+	assert.Equal(t, "[]", sc501.TargetValues)
+
+	// 验证清理报告包含未重建用户、无归属仓库与高优定时任务提醒
+	csvBytes, err := os.ReadFile(res.ReportCSVPath)
+	require.NoError(t, err)
+	csvStr := string(csvBytes)
+	assert.Contains(t, csvStr, "owner_unassigned")
+	assert.Contains(t, csvStr, "idata returned 0 records")
+	assert.Contains(t, csvStr, "sync_error")
+	assert.Contains(t, csvStr, "high_priority_reconfig")
+
+	// 验证一键 Rollback 完整恢复 6 张表原始状态
+	require.NoError(t, RunRollback(db, res.SnapshotPath))
+
+	var oldDepts []commonModels.Department
+	require.NoError(t, db.Order("id ASC").Find(&oldDepts).Error)
+	require.Len(t, oldDepts, 2)
+	assert.Equal(t, uint(5), oldDepts[0].ID)
+	assert.Equal(t, "老平台部", oldDepts[0].Name)
+	assert.Equal(t, uint(6), oldDepts[1].ID)
+
+	require.NoError(t, db.First(&r202, 202).Error)
+	require.NotNil(t, r202.DepartmentID)
+	assert.Equal(t, uint(6), *r202.DepartmentID)
+
+	require.NoError(t, db.First(&mr302, 302).Error)
+	require.NotNil(t, mr302.DepartmentID)
+	assert.Equal(t, uint(6), *mr302.DepartmentID)
+
+	require.NoError(t, db.First(&ap401, 401).Error)
+	require.NotNil(t, ap401.DepartmentID)
+	assert.Equal(t, uint(5), *ap401.DepartmentID)
+
+	require.NoError(t, db.First(&sc501, 501).Error)
+	assert.Equal(t, "[5, 6]", sc501.TargetValues)
+}
+
+func stringUint(v uint) string {
+	return jsonNumber(v)
+}
+
+func jsonNumber(v uint) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
