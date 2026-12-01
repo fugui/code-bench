@@ -15,7 +15,7 @@ import {
 } from '@code/common';
 
 import { useToast } from '../components/Toast';
-import { sshToHttps, httpsToSsh, detectRepoProtocol, extractRepoPath } from '../utils/urlUtils';
+import { sshToHttps, resolveRepoWebUrl, httpsToSsh, detectRepoProtocol, extractRepoPath } from '../utils/urlUtils';
 import MemberSearchSelect from '../components/MemberSearchSelect';
 import MultiMemberSearchSelect from '../components/MultiMemberSearchSelect';
 import { AUTH_TOKEN_KEY } from '../config';
@@ -636,7 +636,7 @@ function Repositories() {
                   }
                 />
               ) : repos.map(repo => {
-                const targetUrl = repo.http_url || (repo.url ? sshToHttps(repo.url) : '');
+                const targetUrl = resolveRepoWebUrl(repo.http_url, repo.url);
                 return (
                   <tr key={repo.id}>
                     <td style={{ fontWeight: 500 }}>
@@ -647,7 +647,7 @@ function Repositories() {
                           rel="noreferrer"
                           className="flex-center"
                           style={{ justifyContent: 'flex-start', color: 'var(--color-primary)', textDecoration: 'none', gap: 4 }}
-                          title={repo.url || repo.http_url}
+                          title={targetUrl}
                         >
                           <span>{repo.name}</span>
                           {repo.project_id && <span className="text-muted" style={{ fontSize: '0.8rem' }}>(ID: {repo.project_id})</span>}

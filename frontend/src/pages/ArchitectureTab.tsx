@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useToast } from '../components/Toast';
 import { Drawer, useConfirm } from '@code/common';
 import MemberSearchSelect from '../components/MemberSearchSelect';
+import { resolveRepoWebUrl } from '../utils/urlUtils';
 import './ArchitectureTab.css';
 
 import { AUTH_TOKEN_KEY } from '../config';
@@ -34,6 +35,7 @@ interface Repository {
   id: number;
   name: string;
   url: string;
+  http_url?: string;
   description?: string;
   last_commit_hash?: string;
 }
@@ -669,11 +671,16 @@ function ArchitectureTab() {
                   <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>关联代码仓</span>
                   <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
                     <GitBranch size={14} style={{ color: 'var(--color-text-muted)' }} />
-                    {selectedNode.repo ? (
-                      <a href={selectedNode.repo.url} target="_blank" rel="noopener noreferrer" className="code-arch-link">
-                        {selectedNode.repo.name}
-                      </a>
-                    ) : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
+                    {selectedNode.repo ? (() => {
+                      const repoWebUrl = resolveRepoWebUrl(selectedNode.repo.http_url, selectedNode.repo.url);
+                      return repoWebUrl ? (
+                        <a href={repoWebUrl} target="_blank" rel="noopener noreferrer" className="code-arch-link" title={repoWebUrl}>
+                          {selectedNode.repo.name}
+                        </a>
+                      ) : (
+                        <span>{selectedNode.repo.name}</span>
+                      );
+                    })() : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
                   </span>
                 </div>
                 <div>

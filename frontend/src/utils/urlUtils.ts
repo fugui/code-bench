@@ -1,6 +1,6 @@
-import { sshToHttps } from '@code/common';
+import { sshToHttps, resolveRepoWebUrl } from '@code/common';
 
-export { sshToHttps };
+export { sshToHttps, resolveRepoWebUrl };
 
 /**
  * 将 HTTPS 或 HTTP URL (或 SCP 格式) 转换为标准 SSH URI 克隆地址 (ssh://git@host/group/project.git)
