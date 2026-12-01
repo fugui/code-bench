@@ -1,19 +1,326 @@
 package handlers
 
 import (
+	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"code-bench/database"
 	"code-bench/models"
+	commonAudit "code-common/backend/audit"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
+
+var (
+	archIdentifierRegex = regexp.MustCompile(`^[A-Z0-9_-]+$`)
+	archArtifactSegRe   = regexp.MustCompile(`^[A-Za-z0-9_.\-]+:(SCH|LCH|MCH|DHH)(,(SCH|LCH|MCH|DHH))*$`)
+	archFDCodeRegex     = regexp.MustCompile(`^FD\d{4}$`)
+)
+
+func isValidArchType(t string) bool {
+	switch t {
+	case models.ArchTypeProduct, models.ArchTypeSubsystem, models.ArchTypeGroup, models.ArchTypeModule:
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanRelPathSegment(seg string) (string, error) {
+	s := strings.TrimSpace(seg)
+	for strings.HasPrefix(s, "./") || strings.HasPrefix(s, "/") {
+		s = strings.TrimPrefix(s, "./")
+		s = strings.TrimPrefix(s, "/")
+		s = strings.TrimSpace(s)
+	}
+	if s == "." {
+		return "", nil
+	}
+	if s == "" {
+		return "", nil
+	}
+	for _, part := range strings.Split(s, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("路径不允许包含 '..' 上级跳转")
+		}
+	}
+	return strings.TrimSuffix(s, "/"), nil
+}
+
+func normalizeAndValidateBuildDir(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parts := strings.Split(raw, ";")
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		seg, err := cleanRelPathSegment(p)
+		if err != nil {
+			return "", fmt.Errorf("代码构建目录不允许包含 '..' 路径跳转")
+		}
+		if seg != "" {
+			cleaned = append(cleaned, seg)
+		}
+	}
+	result := strings.Join(cleaned, ";")
+	if len(result) > 255 {
+		return "", fmt.Errorf("代码构建目录总长度不能超过 255 个字符")
+	}
+	return result, nil
+}
+
+func normalizeSubdirField(raw string) (string, error) {
+	seg, err := cleanRelPathSegment(raw)
+	if err != nil {
+		return "", fmt.Errorf("子目录路径不允许包含 '..' 路径跳转")
+	}
+	return seg, nil
+}
+
+func normalizeAndValidateArtifacts(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parts := strings.Split(raw, ";")
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		seg := strings.TrimSpace(p)
+		if seg == "" {
+			continue
+		}
+		if !archArtifactSegRe.MatchString(seg) {
+			return "", fmt.Errorf("构建产物格式非法，应为 名称:SCH/LCH/MCH/DHH（多项以分号分隔）")
+		}
+		colonIdx := strings.Index(seg, ":")
+		arches := strings.Split(seg[colonIdx+1:], ",")
+		seen := make(map[string]bool, len(arches))
+		for _, a := range arches {
+			if seen[a] {
+				return "", fmt.Errorf("构建产物 %q 存在重复的硬件架构后缀 %s", seg, a)
+			}
+			seen[a] = true
+		}
+		cleaned = append(cleaned, seg)
+	}
+	return strings.Join(cleaned, ";"), nil
+}
+
+func normalizeAndValidateFDCode(raw string) (string, error) {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if code == "" {
+		return "", nil
+	}
+	if !archFDCodeRegex.MatchString(code) {
+		return "", fmt.Errorf("所属FD格式非法，应为 FD 加 4 位数字（如 FD0102）")
+	}
+	return code, nil
+}
+
+func validateArchHierarchy(db *gorm.DB, selfID uint, nodeType string, parentID *uint) error {
+	if selfID > 0 && parentID != nil {
+		if *parentID == selfID {
+			return fmt.Errorf("架构元素不能将自身设置为父节点")
+		}
+		if isDescendantOf(*parentID, selfID) {
+			return fmt.Errorf("检测到循环引用：父节点不能是该节点自身的子孙节点")
+		}
+	}
+
+	var parent models.ArchitectureElement
+	if parentID != nil {
+		if err := db.First(&parent, *parentID).Error; err != nil {
+			return fmt.Errorf("父级架构元素不存在")
+		}
+	}
+
+	switch nodeType {
+	case models.ArchTypeProduct:
+		if parentID != nil {
+			return fmt.Errorf("产品/系统节点必须作为顶层节点，不能设置父节点")
+		}
+		if selfID > 0 {
+			var badChildCount int64
+			if err := db.Model(&models.ArchitectureElement{}).
+				Where("parent_id = ? AND type != ?", selfID, models.ArchTypeSubsystem).
+				Count(&badChildCount).Error; err != nil {
+				return err
+			}
+			if badChildCount > 0 {
+				return fmt.Errorf("产品/系统节点下的直接子节点必须全部为子系统")
+			}
+		}
+	case models.ArchTypeSubsystem:
+		if parentID == nil {
+			return fmt.Errorf("子系统必须指定所属的产品/系统节点")
+		}
+		if parent.Type != models.ArchTypeProduct {
+			return fmt.Errorf("子系统的父节点类型必须为产品/系统")
+		}
+		if selfID > 0 {
+			var badChildCount int64
+			if err := db.Model(&models.ArchitectureElement{}).
+				Where("parent_id = ? AND type IN ?", selfID, []string{models.ArchTypeProduct, models.ArchTypeSubsystem}).
+				Count(&badChildCount).Error; err != nil {
+				return err
+			}
+			if badChildCount > 0 {
+				return fmt.Errorf("子系统下不能挂载产品或子系统节点")
+			}
+		}
+	case models.ArchTypeGroup:
+		if parentID == nil {
+			return fmt.Errorf("功能组必须指定父级子系统或上级功能组")
+		}
+		if parent.Type != models.ArchTypeSubsystem && parent.Type != models.ArchTypeGroup {
+			return fmt.Errorf("功能组的父节点类型必须为子系统或功能组")
+		}
+		if selfID > 0 {
+			var badChildCount int64
+			if err := db.Model(&models.ArchitectureElement{}).
+				Where("parent_id = ? AND type IN ?", selfID, []string{models.ArchTypeProduct, models.ArchTypeSubsystem}).
+				Count(&badChildCount).Error; err != nil {
+				return err
+			}
+			if badChildCount > 0 {
+				return fmt.Errorf("功能组下不能挂载产品或子系统节点")
+			}
+		}
+	case models.ArchTypeModule:
+		if parentID == nil {
+			return fmt.Errorf("功能模块必须指定父级功能组或子系统")
+		}
+		if parent.Type != models.ArchTypeGroup && parent.Type != models.ArchTypeSubsystem {
+			return fmt.Errorf("功能模块的父节点类型必须为功能组或子系统")
+		}
+		if selfID > 0 {
+			var childCount int64
+			if err := db.Model(&models.ArchitectureElement{}).Where("parent_id = ?", selfID).Count(&childCount).Error; err != nil {
+				return err
+			}
+			if childCount > 0 {
+				return fmt.Errorf("该节点下存在子架构元素，不能修改为功能模块")
+			}
+		}
+	default:
+		return fmt.Errorf("无效的节点类型")
+	}
+	return nil
+}
+
+type lightArchNode struct {
+	ID         uint
+	Type       string
+	ParentID   *uint
+	Identifier string
+}
+
+func resolveRootProductIDFromMap(startParentID *uint, nodeMap map[uint]lightArchNode) uint {
+	if startParentID == nil {
+		return 0
+	}
+	visited := make(map[uint]bool, 8)
+	currID := *startParentID
+	for currID > 0 && !visited[currID] {
+		visited[currID] = true
+		n, ok := nodeMap[currID]
+		if !ok {
+			return 0
+		}
+		if n.Type == models.ArchTypeProduct {
+			return n.ID
+		}
+		if n.ParentID == nil {
+			return 0
+		}
+		currID = *n.ParentID
+	}
+	return 0
+}
+
+func validateArchUniqueness(db *gorm.DB, excludeID uint, nodeType string, identifier string, parentID *uint) error {
+	switch nodeType {
+	case models.ArchTypeProduct:
+		q := db.Model(&models.ArchitectureElement{}).
+			Where("type = ? AND UPPER(identifier) = UPPER(?)", models.ArchTypeProduct, identifier)
+		if excludeID > 0 {
+			q = q.Where("id != ?", excludeID)
+		}
+		var cnt int64
+		if err := q.Count(&cnt).Error; err != nil {
+			return err
+		}
+		if cnt > 0 {
+			return fmt.Errorf("产品/系统标识 %q 已存在", identifier)
+		}
+	case models.ArchTypeSubsystem:
+		if parentID == nil {
+			return nil
+		}
+		q := db.Model(&models.ArchitectureElement{}).
+			Where("type = ? AND parent_id = ? AND UPPER(identifier) = UPPER(?)", models.ArchTypeSubsystem, *parentID, identifier)
+		if excludeID > 0 {
+			q = q.Where("id != ?", excludeID)
+		}
+		var cnt int64
+		if err := q.Count(&cnt).Error; err != nil {
+			return err
+		}
+		if cnt > 0 {
+			return fmt.Errorf("同一产品/系统下已存在相同标识的子系统 %q", identifier)
+		}
+	case models.ArchTypeGroup:
+		if parentID == nil {
+			return nil
+		}
+		q := db.Model(&models.ArchitectureElement{}).
+			Where("type = ? AND parent_id = ? AND UPPER(identifier) = UPPER(?)", models.ArchTypeGroup, *parentID, identifier)
+		if excludeID > 0 {
+			q = q.Where("id != ?", excludeID)
+		}
+		var cnt int64
+		if err := q.Count(&cnt).Error; err != nil {
+			return err
+		}
+		if cnt > 0 {
+			return fmt.Errorf("同一父节点下已存在相同标识的功能组 %q", identifier)
+		}
+	case models.ArchTypeModule:
+		var nodes []lightArchNode
+		if err := db.Model(&models.ArchitectureElement{}).
+			Select("id, type, parent_id, identifier").
+			Find(&nodes).Error; err != nil {
+			return err
+		}
+		nodeMap := make(map[uint]lightArchNode, len(nodes))
+		for _, n := range nodes {
+			nodeMap[n.ID] = n
+		}
+		targetRootProductID := resolveRootProductIDFromMap(parentID, nodeMap)
+		for _, n := range nodes {
+			if n.ID == excludeID || n.Type != models.ArchTypeModule {
+				continue
+			}
+			if !strings.EqualFold(n.Identifier, identifier) {
+				continue
+			}
+			if resolveRootProductIDFromMap(n.ParentID, nodeMap) == targetRootProductID {
+				return fmt.Errorf("同一产品/系统下已存在相同标识的功能模块 %q", identifier)
+			}
+		}
+	}
+	return nil
+}
 
 // GetArchElements returns all architecture elements
 func GetArchElements(c *gin.Context) {
 	var elements []models.ArchitectureElement
-	if err := database.DB.Preload("Repo").Preload("Owner").Find(&elements).Error; err != nil {
+	if err := database.DB.Preload("Repo").Preload("Owner").Order("id ASC").Find(&elements).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch architecture elements: " + err.Error()})
 		return
 	}
@@ -28,9 +335,18 @@ func CreateArchElement(c *gin.Context) {
 		return
 	}
 
-	// Basic validation
+	element.Identifier = strings.ToUpper(strings.TrimSpace(element.Identifier))
+	element.NameCn = strings.TrimSpace(element.NameCn)
+	element.NameEn = strings.TrimSpace(element.NameEn)
+	element.Type = strings.TrimSpace(element.Type)
+	element.Description = strings.TrimSpace(element.Description)
+
 	if element.Identifier == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "标识名称不能为空"})
+		return
+	}
+	if !archIdentifierRegex.MatchString(element.Identifier) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "标识名称必须由大写英文字母、数字、下划线或连字符组成"})
 		return
 	}
 	if element.NameCn == "" {
@@ -41,21 +357,52 @@ func CreateArchElement(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "英文名称不能为空"})
 		return
 	}
-	if element.Type != "subsystem" && element.Type != "group" && element.Type != "module" {
+	if !isValidArchType(element.Type) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的节点类型"})
 		return
 	}
 
-	// If parent ID is provided, verify it exists
-	if element.ParentID != nil {
-		var parent models.ArchitectureElement
-		if err := database.DB.First(&parent, *element.ParentID).Error; err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "父级架构元素不存在"})
-			return
-		}
+	buildDir, err := normalizeAndValidateBuildDir(element.BuildDir)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	element.BuildDir = buildDir
+
+	artifacts, err := normalizeAndValidateArtifacts(element.Artifacts)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	element.Artifacts = artifacts
+
+	fdCode, err := normalizeAndValidateFDCode(element.FDCode)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	element.FDCode = fdCode
+
+	subdir, err := normalizeSubdirField(element.Subdirectory)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if element.Type == models.ArchTypeModule && subdir == "" && element.BuildDir != "" && !strings.Contains(element.BuildDir, ";") {
+		subdir = element.BuildDir
+	}
+	element.Subdirectory = subdir
+
+	if err := validateArchHierarchy(database.DB, 0, element.Type, element.ParentID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 
-	// If owner ID is provided, verify it exists
+	if err := validateArchUniqueness(database.DB, 0, element.Type, element.Identifier, element.ParentID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	if element.OwnerID != nil {
 		var owner models.User
 		if err := database.DB.First(&owner, *element.OwnerID).Error; err != nil {
@@ -64,7 +411,6 @@ func CreateArchElement(c *gin.Context) {
 		}
 	}
 
-	// If repo ID is provided, verify it exists
 	if element.RepoID != nil {
 		var repo models.Repository
 		if err := database.DB.First(&repo, *element.RepoID).Error; err != nil {
@@ -78,11 +424,16 @@ func CreateArchElement(c *gin.Context) {
 		return
 	}
 
-	// Reload with associations
 	if err := database.DB.Preload("Repo").Preload("Owner").First(&element, element.ID).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "获取新增架构元素失败: " + err.Error()})
 		return
 	}
+
+	commonAudit.SetAuditContext(c, "arch", "create", models.AuditLevelP1,
+		fmt.Sprintf("创建了架构元素: %s [%s]", element.NameCn, element.Identifier),
+		"architecture_element", fmt.Sprintf("%d", element.ID), element.NameCn,
+		nil, element)
+
 	c.JSON(http.StatusCreated, element)
 }
 
@@ -96,10 +447,11 @@ func UpdateArchElement(c *gin.Context) {
 	}
 
 	var element models.ArchitectureElement
-	if err := database.DB.First(&element, id).Error; err != nil {
+	if err := database.DB.Preload("Repo").Preload("Owner").First(&element, id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "架构元素不存在"})
 		return
 	}
+	before := element
 
 	var input struct {
 		Identifier   *string `json:"identifier"`
@@ -109,6 +461,9 @@ func UpdateArchElement(c *gin.Context) {
 		ParentID     **uint  `json:"parent_id"`
 		OwnerID      **uint  `json:"owner_id"`
 		RepoID       **uint  `json:"repo_id"`
+		BuildDir     *string `json:"build_dir"`
+		Artifacts    *string `json:"artifacts"`
+		FDCode       *string `json:"fd_code"`
 		Subdirectory *string `json:"subdirectory"`
 		Description  *string `json:"description"`
 	}
@@ -119,58 +474,72 @@ func UpdateArchElement(c *gin.Context) {
 	}
 
 	updates := map[string]interface{}{}
+	targetIdentifier := element.Identifier
+	targetType := element.Type
+	targetParentID := element.ParentID
+	targetBuildDir := element.BuildDir
+	targetSubdir := element.Subdirectory
+	explicitlyClearedSubdir := false
 
 	if input.Identifier != nil {
-		if *input.Identifier == "" {
+		cleanedID := strings.ToUpper(strings.TrimSpace(*input.Identifier))
+		if cleanedID == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "标识名称不能为空"})
 			return
 		}
-		updates["identifier"] = *input.Identifier
+		if !archIdentifierRegex.MatchString(cleanedID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "标识名称必须由大写英文字母、数字、下划线或连字符组成"})
+			return
+		}
+		targetIdentifier = cleanedID
+		updates["identifier"] = cleanedID
 	}
 	if input.NameCn != nil {
-		if *input.NameCn == "" {
+		trimmed := strings.TrimSpace(*input.NameCn)
+		if trimmed == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "中文名称不能为空"})
 			return
 		}
-		updates["name_cn"] = *input.NameCn
+		updates["name_cn"] = trimmed
 	}
 	if input.NameEn != nil {
-		if *input.NameEn == "" {
+		trimmed := strings.TrimSpace(*input.NameEn)
+		if trimmed == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "英文名称不能为空"})
 			return
 		}
-		updates["name_en"] = *input.NameEn
+		updates["name_en"] = trimmed
 	}
 	if input.Type != nil {
-		if *input.Type != "subsystem" && *input.Type != "group" && *input.Type != "module" {
+		trimmed := strings.TrimSpace(*input.Type)
+		if !isValidArchType(trimmed) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "无效的节点类型"})
 			return
 		}
-		updates["type"] = *input.Type
+		targetType = trimmed
+		updates["type"] = trimmed
 	}
 	if input.ParentID != nil {
 		if *input.ParentID == nil {
+			targetParentID = nil
 			updates["parent_id"] = nil
 		} else {
 			newParentID := **input.ParentID
-			if newParentID == uint(id) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "架构元素不能将自身设置为父节点"})
-				return
-			}
-			// Verify parent exists
-			var parent models.ArchitectureElement
-			if err := database.DB.First(&parent, newParentID).Error; err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "设置的父级架构元素不存在"})
-				return
-			}
-			// Check cycle
-			if isDescendantOf(newParentID, uint(id)) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "检测到循环引用：父节点不能是该节点自身的子孙节点"})
-				return
-			}
+			targetParentID = &newParentID
 			updates["parent_id"] = newParentID
 		}
 	}
+
+	if err := validateArchHierarchy(database.DB, uint(id), targetType, targetParentID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if err := validateArchUniqueness(database.DB, uint(id), targetType, targetIdentifier, targetParentID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	if input.OwnerID != nil {
 		if *input.OwnerID == nil {
 			updates["owner_id"] = nil
@@ -197,25 +566,80 @@ func UpdateArchElement(c *gin.Context) {
 			updates["repo_id"] = newRepoID
 		}
 	}
+	if input.BuildDir != nil {
+		bd, err := normalizeAndValidateBuildDir(*input.BuildDir)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		targetBuildDir = bd
+		updates["build_dir"] = bd
+	}
+	if input.Artifacts != nil {
+		art, err := normalizeAndValidateArtifacts(*input.Artifacts)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		updates["artifacts"] = art
+	}
+	if input.FDCode != nil {
+		fd, err := normalizeAndValidateFDCode(*input.FDCode)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		updates["fd_code"] = fd
+	}
 	if input.Subdirectory != nil {
-		updates["subdirectory"] = *input.Subdirectory
+		sd, err := normalizeSubdirField(*input.Subdirectory)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if sd == "" && element.Subdirectory != "" {
+			explicitlyClearedSubdir = true
+		}
+		targetSubdir = sd
+		updates["subdirectory"] = sd
+	}
+	if targetType == models.ArchTypeModule && targetSubdir == "" && !explicitlyClearedSubdir && targetBuildDir != "" && !strings.Contains(targetBuildDir, ";") {
+		updates["subdirectory"] = targetBuildDir
 	}
 	if input.Description != nil {
-		updates["description"] = *input.Description
+		updates["description"] = strings.TrimSpace(*input.Description)
 	}
 
 	if len(updates) > 0 {
-		if err := database.DB.Model(&element).Updates(updates).Error; err != nil {
+		err = database.DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&element).Updates(updates).Error; err != nil {
+				return err
+			}
+			if before.Type == models.ArchTypeSubsystem && targetType == models.ArchTypeSubsystem && targetIdentifier != before.Identifier {
+				if err := tx.Model(&models.Repository{}).
+					Where("subsystem_id = ?", before.ID).
+					Update("service_group", targetIdentifier).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "更新架构元素失败: " + err.Error()})
 			return
 		}
 	}
 
-	// Reload with associations
 	if err := database.DB.Preload("Repo").Preload("Owner").First(&element, id).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "获取更新后的架构元素失败: " + err.Error()})
 		return
 	}
+
+	commonAudit.SetAuditContext(c, "arch", "update", models.AuditLevelP1,
+		fmt.Sprintf("修改了架构元素: %s [%s]", element.NameCn, element.Identifier),
+		"architecture_element", fmt.Sprintf("%d", element.ID), element.NameCn,
+		before, element)
+
 	c.JSON(http.StatusOK, element)
 }
 
@@ -228,7 +652,12 @@ func DeleteArchElement(c *gin.Context) {
 		return
 	}
 
-	// Check if this node has any children
+	var element models.ArchitectureElement
+	if err := database.DB.First(&element, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "架构元素不存在"})
+		return
+	}
+
 	var count int64
 	if err := database.DB.Model(&models.ArchitectureElement{}).Where("parent_id = ?", id).Count(&count).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询子架构元素失败: " + err.Error()})
@@ -239,10 +668,27 @@ func DeleteArchElement(c *gin.Context) {
 		return
 	}
 
+	if element.Type == models.ArchTypeSubsystem {
+		var repoCount int64
+		if err := database.DB.Model(&models.Repository{}).Where("subsystem_id = ?", id).Count(&repoCount).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "查询关联代码仓失败: " + err.Error()})
+			return
+		}
+		if repoCount > 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "无法删除：该子系统下仍有关联代码仓"})
+			return
+		}
+	}
+
 	if err := database.DB.Delete(&models.ArchitectureElement{}, id).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除架构元素失败: " + err.Error()})
 		return
 	}
+
+	commonAudit.SetAuditContext(c, "arch", "delete", models.AuditLevelP1,
+		fmt.Sprintf("删除了架构元素: %s [%s]", element.NameCn, element.Identifier),
+		"architecture_element", fmt.Sprintf("%d", element.ID), element.NameCn,
+		element, nil)
 
 	c.JSON(http.StatusOK, gin.H{"message": "架构元素删除成功"})
 }
@@ -250,7 +696,9 @@ func DeleteArchElement(c *gin.Context) {
 // isDescendantOf helper to check if nodeID is a descendant of potentialAncestorID
 func isDescendantOf(nodeID uint, potentialAncestorID uint) bool {
 	currID := nodeID
-	for {
+	visited := make(map[uint]bool, 8)
+	for !visited[currID] {
+		visited[currID] = true
 		var node models.ArchitectureElement
 		if err := database.DB.Select("parent_id").First(&node, currID).Error; err != nil {
 			return false
@@ -263,4 +711,5 @@ func isDescendantOf(nodeID uint, potentialAncestorID uint) bool {
 		}
 		currID = *node.ParentID
 	}
+	return false
 }

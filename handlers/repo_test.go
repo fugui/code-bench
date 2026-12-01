@@ -6,6 +6,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -33,15 +34,26 @@ func setupTestDB(t *testing.T) *gorm.DB {
 	}
 	database.DB = db
 
-	// 预置默认子系统 code-bench
+	// 预置默认产品与默认子系统 code-bench
+	defaultProduct := models.ArchitectureElement{
+		ID:         100,
+		Identifier: models.DefaultProductIdentifier,
+		NameCn:     models.DefaultProductNameCn,
+		NameEn:     models.DefaultProductNameEn,
+		Type:       models.ArchTypeProduct,
+	}
+	database.DB.Create(&defaultProduct)
+
 	defaultArch := models.ArchitectureElement{
 		ID:         1,
 		Identifier: "code-bench",
 		NameCn:     "代码度量",
 		NameEn:     "Code Bench",
-		Type:       "subsystem",
+		Type:       models.ArchTypeSubsystem,
+		ParentID:   &defaultProduct.ID,
 	}
 	database.DB.Create(&defaultArch)
+	database.DB.Exec("SELECT setval(pg_get_serial_sequence('architecture_elements', 'id'), COALESCE((SELECT MAX(id) FROM architecture_elements), 1))")
 
 	return database.DB
 }
@@ -119,13 +131,16 @@ func TestImportReposNew(t *testing.T) {
 		t.Errorf("expected OwnerID to be 1, but got %d", imported.OwnerID)
 	}
 
-	// 校验架构元素关联：匹配到子系统 "code-bench" 并设置了双向关联
+	// 校验架构元素关联：匹配到子系统 "code-bench" 且设置 SubsystemID（不再覆写子系统 RepoID）
+	if imported.SubsystemID == nil || *imported.SubsystemID != 1 {
+		t.Errorf("expected Repository.SubsystemID to be 1, got %v", imported.SubsystemID)
+	}
 	var updatedArch models.ArchitectureElement
 	if err := db.First(&updatedArch, 1).Error; err != nil {
 		t.Fatalf("failed to find arch element: %v", err)
 	}
-	if updatedArch.RepoID == nil || *updatedArch.RepoID != imported.ID {
-		t.Errorf("expected ArchElement.RepoID to be %d, but got %v", imported.ID, updatedArch.RepoID)
+	if updatedArch.RepoID != nil {
+		t.Errorf("expected subsystem ArchElement.RepoID to remain nil, got %v", *updatedArch.RepoID)
 	}
 
 	if imported.ProjectID != "10001" {
@@ -796,15 +811,18 @@ func TestImportReposSubsystemInvalidFallbackToURL(t *testing.T) {
 	}
 	db.Create(&user)
 
-	// 创建已有的架构子系统 "order-service"
+	// 创建已有的架构子系统 "order-service"（归属默认产品 100）
+	prodID := uint(100)
 	archElem := models.ArchitectureElement{
 		ID:         5,
 		Identifier: "order-service",
 		NameCn:     "订单服务",
 		NameEn:     "Order Service",
-		Type:       "subsystem",
+		Type:       models.ArchTypeSubsystem,
+		ParentID:   &prodID,
 	}
 	db.Create(&archElem)
+	db.Exec("SELECT setval(pg_get_serial_sequence('architecture_elements', 'id'), COALESCE((SELECT MAX(id) FROM architecture_elements), 1))")
 
 	// CSV 中填写的子系统为“不存在的乱码子系统”，但 URL 路径包含 order-service
 	csvContent := "RepoURL,田主,分支,部门名称,子系统\n" +
@@ -840,11 +858,14 @@ func TestImportReposSubsystemInvalidFallbackToURL(t *testing.T) {
 	if imported.ServiceGroup != "order-service" {
 		t.Errorf("expected ServiceGroup to be 'order-service' (URL match), got %q", imported.ServiceGroup)
 	}
+	if imported.SubsystemID == nil || *imported.SubsystemID != 5 {
+		t.Errorf("expected SubsystemID to be 5, got %v", imported.SubsystemID)
+	}
 
 	var updatedArch models.ArchitectureElement
 	db.First(&updatedArch, 5)
-	if updatedArch.RepoID == nil || *updatedArch.RepoID != imported.ID {
-		t.Errorf("expected ArchitectureElement to be linked to repo ID %d, got %v", imported.ID, updatedArch.RepoID)
+	if updatedArch.RepoID != nil {
+		t.Errorf("expected subsystem ArchElement.RepoID to remain nil, got %v", *updatedArch.RepoID)
 	}
 }
 
@@ -1024,5 +1045,167 @@ func TestUpdateRepoRejectDuplicate(t *testing.T) {
 
 	if w.Code != http.StatusConflict {
 		t.Errorf("expected status 409 when updating to an existing repo name, got %d, body: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCrossProductDuplicateSubsystemDisambiguation(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	prevSyncURL := models.AppConfig.Sync.RepoDetailURL
+	models.AppConfig.Sync.RepoDetailURL = ""
+	defer func() {
+		models.AppConfig.Sync.RepoDetailURL = prevSyncURL
+	}()
+
+	dept := models.Department{Name: "架构部"}
+	db.Create(&dept)
+	deptID := dept.ID
+	owner := models.User{EmployeeID: "emp_disambig", Email: "disambig@example.com", Name: "消歧测试员", DepartmentID: &deptID}
+	db.Create(&owner)
+
+	var prodA models.ArchitectureElement
+	if err := db.First(&prodA, 100).Error; err != nil {
+		t.Fatalf("failed to load default product: %v", err)
+	}
+	prodB := models.ArchitectureElement{
+		Identifier: "PRODUCT_B",
+		NameCn:     "产品 B",
+		NameEn:     "Product B",
+		Type:       models.ArchTypeProduct,
+	}
+	db.Create(&prodB)
+
+	subA := models.ArchitectureElement{
+		Identifier: "AUTH",
+		NameCn:     "认证子系统",
+		NameEn:     "Auth Subsystem",
+		Type:       models.ArchTypeSubsystem,
+		ParentID:   &prodA.ID,
+	}
+	subB := models.ArchitectureElement{
+		Identifier: "AUTH",
+		NameCn:     "认证子系统",
+		NameEn:     "Auth Subsystem",
+		Type:       models.ArchTypeSubsystem,
+		ParentID:   &prodB.ID,
+	}
+	db.Create(&subA)
+	db.Create(&subB)
+
+	gin.SetMode(gin.TestMode)
+
+	// (a) 未传产品标识直接传重名 service_group="AUTH" 返回 400 歧义拦截
+	w1 := httptest.NewRecorder()
+	ctx1, _ := gin.CreateTestContext(w1)
+	payload1 := `{"name":"ambig-repo","url":"ssh://git@example.com/team/ambig-repo.git","branch":"master","department_id":` + strconv.Itoa(int(dept.ID)) + `,"owner_id":` + strconv.Itoa(int(owner.ID)) + `,"service_group":"AUTH"}`
+	req1, _ := http.NewRequest("POST", "/api/repos", strings.NewReader(payload1))
+	req1.Header.Set("Content-Type", "application/json")
+	ctx1.Request = req1
+	CreateRepo(ctx1)
+	if w1.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ambiguous subsystem, got %d, body: %s", w1.Code, w1.Body.String())
+	}
+
+	// (b) 显式传入 subsystem_id / product_id 成功创建并精确关联
+	w2 := httptest.NewRecorder()
+	ctx2, _ := gin.CreateTestContext(w2)
+	payload2 := `{"name":"repo-prod-a","url":"ssh://git@example.com/pa/repo-prod-a.git","branch":"master","department_id":` + strconv.Itoa(int(dept.ID)) + `,"owner_id":` + strconv.Itoa(int(owner.ID)) + `,"product_id":` + strconv.Itoa(int(prodA.ID)) + `,"subsystem_id":` + strconv.Itoa(int(subA.ID)) + `}`
+	req2, _ := http.NewRequest("POST", "/api/repos", strings.NewReader(payload2))
+	req2.Header.Set("Content-Type", "application/json")
+	ctx2.Request = req2
+	CreateRepo(ctx2)
+	if w2.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for explicit subsystem_id, got %d, body: %s", w2.Code, w2.Body.String())
+	}
+
+	w3 := httptest.NewRecorder()
+	ctx3, _ := gin.CreateTestContext(w3)
+	payload3 := `{"name":"repo-prod-b","url":"ssh://git@example.com/pb/repo-prod-b.git","branch":"master","department_id":` + strconv.Itoa(int(dept.ID)) + `,"owner_id":` + strconv.Itoa(int(owner.ID)) + `,"product_id":` + strconv.Itoa(int(prodB.ID)) + `,"service_group":"AUTH"}`
+	req3, _ := http.NewRequest("POST", "/api/repos", strings.NewReader(payload3))
+	req3.Header.Set("Content-Type", "application/json")
+	ctx3.Request = req3
+	CreateRepo(ctx3)
+	if w3.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for product_id + service_group, got %d, body: %s", w3.Code, w3.Body.String())
+	}
+
+	var repoA, repoB models.Repository
+	db.Where("name = ?", "repo-prod-a").First(&repoA)
+	db.Where("name = ?", "repo-prod-b").First(&repoB)
+	if repoA.SubsystemID == nil || *repoA.SubsystemID != subA.ID {
+		t.Fatalf("expected repoA SubsystemID=%d, got %v", subA.ID, repoA.SubsystemID)
+	}
+	if repoB.SubsystemID == nil || *repoB.SubsystemID != subB.ID {
+		t.Fatalf("expected repoB SubsystemID=%d, got %v", subB.ID, repoB.SubsystemID)
+	}
+
+	// (c) CSV 导入带「产品」列精准导入（Mock remote sync）
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Query().Get("path")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"id":               20099,
+			"ssh_url_to_repo":  "git@example.com:" + path + ".git",
+			"http_url_to_repo": "https://example.com/" + path + ".git",
+		})
+	}))
+	defer mockServer.Close()
+	models.AppConfig.Sync.RepoDetailURL = mockServer.URL
+
+	csvContent := "代码仓,RepoURL,田主,分支,部门名称,产品,子系统\n" +
+		"csv-prod-b,git@example.com:pb/csv-prod-b.git,emp_disambig,master,架构部,产品 B,AUTH\n"
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	part, _ := writer.CreateFormFile("file", "disambig.csv")
+	_, _ = part.Write([]byte(csvContent))
+	_ = writer.Close()
+
+	wCSV := httptest.NewRecorder()
+	ctxCSV, _ := gin.CreateTestContext(wCSV)
+	reqCSV, _ := http.NewRequest("POST", "/api/repos/import", body)
+	reqCSV.Header.Set("Content-Type", writer.FormDataContentType())
+	ctxCSV.Request = reqCSV
+	ImportRepos(ctxCSV)
+	if wCSV.Code != http.StatusOK {
+		t.Fatalf("expected 200 on CSV import, got %d, body: %s", wCSV.Code, wCSV.Body.String())
+	}
+
+	var csvRepo models.Repository
+	if err := db.Where("name = ?", "csv-prod-b").First(&csvRepo).Error; err != nil {
+		t.Fatalf("expected csv-prod-b imported, err: %v", err)
+	}
+	if csvRepo.SubsystemID == nil || *csvRepo.SubsystemID != subB.ID {
+		t.Fatalf("expected csv-prod-b SubsystemID=%d, got %v", subB.ID, csvRepo.SubsystemID)
+	}
+
+	// (d) GetRepos 按 product_id 与 subsystem_id 精确筛选隔离
+	wListB := httptest.NewRecorder()
+	ctxListB, _ := gin.CreateTestContext(wListB)
+	reqListB, _ := http.NewRequest("GET", "/api/repos?product_id="+strconv.Itoa(int(prodB.ID)), nil)
+	ctxListB.Request = reqListB
+	GetRepos(ctxListB)
+	var listRespB struct {
+		Items []models.Repository `json:"items"`
+		Total int64               `json:"total"`
+	}
+	_ = json.Unmarshal(wListB.Body.Bytes(), &listRespB)
+	if listRespB.Total != 2 {
+		t.Fatalf("expected 2 repos under Product B, got %d", listRespB.Total)
+	}
+
+	wListSubA := httptest.NewRecorder()
+	ctxListSubA, _ := gin.CreateTestContext(wListSubA)
+	reqListSubA, _ := http.NewRequest("GET", "/api/repos?subsystem_id="+strconv.Itoa(int(subA.ID)), nil)
+	ctxListSubA.Request = reqListSubA
+	GetRepos(ctxListSubA)
+	var listRespSubA struct {
+		Items []models.Repository `json:"items"`
+		Total int64               `json:"total"`
+	}
+	_ = json.Unmarshal(wListSubA.Body.Bytes(), &listRespSubA)
+	if listRespSubA.Total != 1 || listRespSubA.Items[0].Name != "repo-prod-a" {
+		t.Fatalf("expected only repo-prod-a for subA, got %+v", listRespSubA)
 	}
 }

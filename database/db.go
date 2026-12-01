@@ -3,6 +3,7 @@ package database
 import (
 	"code-common/backend/gormdb"
 	"log"
+	"strings"
 
 	"code-bench/models"
 
@@ -37,6 +38,10 @@ func InitDB() {
 		log.Fatalf("[Database] Migration failed: %v", err)
 	}
 
+	if err := EnsureDefaultProductAndMigrate(DB); err != nil {
+		log.Fatalf("[Database] Default product migration failed: %v", err)
+	}
+
 	// Seed admin user
 	var count int64
 	DB.Model(&models.User{}).Where("email = ?", "admin@code-shield.com").Count(&count)
@@ -58,4 +63,121 @@ func InitDB() {
 			log.Println("[Database] Seeded default admin user (email: admin@code-shield.com, password: admin123)")
 		}
 	}
+}
+
+// EnsureDefaultProductAndMigrate 幂等初始化默认顶层产品「产品 A」，将无父级存量子系统收拢至其下并回填代码仓 SubsystemID。
+func EnsureDefaultProductAndMigrate(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var products []models.ArchitectureElement
+		if err := tx.Where("type = ?", models.ArchTypeProduct).Order("id ASC").Find(&products).Error; err != nil {
+			return err
+		}
+
+		var orphanSubCount int64
+		if err := tx.Model(&models.ArchitectureElement{}).
+			Where("type = ? AND parent_id IS NULL", models.ArchTypeSubsystem).
+			Count(&orphanSubCount).Error; err != nil {
+			return err
+		}
+
+		var targetProduct *models.ArchitectureElement
+		if len(products) == 0 {
+			defaultProd := models.ArchitectureElement{
+				Identifier:  models.DefaultProductIdentifier,
+				NameCn:      models.DefaultProductNameCn,
+				NameEn:      models.DefaultProductNameEn,
+				Type:        models.ArchTypeProduct,
+				Description: "系统初始化默认产品，支持在架构管理中随时修改名称与标识",
+			}
+			if err := tx.Create(&defaultProd).Error; err != nil {
+				return err
+			}
+			targetProduct = &defaultProd
+		} else {
+			for i := range products {
+				if strings.EqualFold(products[i].Identifier, models.DefaultProductIdentifier) {
+					targetProduct = &products[i]
+					break
+				}
+			}
+			if targetProduct == nil && orphanSubCount > 0 {
+				if len(products) == 1 {
+					targetProduct = &products[0]
+				} else {
+					defaultProd := models.ArchitectureElement{
+						Identifier:  models.DefaultProductIdentifier,
+						NameCn:      models.DefaultProductNameCn,
+						NameEn:      models.DefaultProductNameEn,
+						Type:        models.ArchTypeProduct,
+						Description: "系统初始化默认产品，支持在架构管理中随时修改名称与标识",
+					}
+					if err := tx.Create(&defaultProd).Error; err != nil {
+						return err
+					}
+					targetProduct = &defaultProd
+				}
+			}
+		}
+
+		if orphanSubCount > 0 && targetProduct != nil {
+			if err := tx.Model(&models.ArchitectureElement{}).
+				Where("type = ? AND parent_id IS NULL", models.ArchTypeSubsystem).
+				Update("parent_id", targetProduct.ID).Error; err != nil {
+				return err
+			}
+		}
+
+		var pendingRepos []models.Repository
+		if err := tx.Where("subsystem_id IS NULL AND service_group != ''").Find(&pendingRepos).Error; err != nil {
+			return err
+		}
+		if len(pendingRepos) == 0 {
+			return nil
+		}
+
+		var allSubsystems []models.ArchitectureElement
+		if err := tx.Where("type = ?", models.ArchTypeSubsystem).Order("id ASC").Find(&allSubsystems).Error; err != nil {
+			return err
+		}
+
+		preferredProductID := uint(0)
+		if targetProduct != nil {
+			preferredProductID = targetProduct.ID
+		} else if len(products) == 1 {
+			preferredProductID = products[0].ID
+		}
+
+		for _, r := range pendingRepos {
+			sg := strings.TrimSpace(r.ServiceGroup)
+			if sg == "" {
+				continue
+			}
+			var candidates []models.ArchitectureElement
+			for _, sub := range allSubsystems {
+				if strings.EqualFold(sub.Identifier, sg) || strings.EqualFold(sub.NameCn, sg) || strings.EqualFold(sub.NameEn, sg) {
+					candidates = append(candidates, sub)
+				}
+			}
+			if len(candidates) == 0 {
+				continue
+			}
+			matched := candidates[0]
+			if len(candidates) > 1 && preferredProductID > 0 {
+				for _, cand := range candidates {
+					if cand.ParentID != nil && *cand.ParentID == preferredProductID {
+						matched = cand
+						break
+					}
+				}
+			}
+			if err := tx.Model(&models.Repository{}).Where("id = ?", r.ID).Update("subsystem_id", matched.ID).Error; err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
 }

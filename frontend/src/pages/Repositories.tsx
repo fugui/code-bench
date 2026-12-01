@@ -62,6 +62,16 @@ const getServiceGroupFromUrl = (url: string) => {
   return '';
 };
 
+interface ArchNodeItem {
+  id: number;
+  identifier: string;
+  name_cn: string;
+  name_en: string;
+  type: string;
+  parent_id: number | null;
+  parent?: ArchNodeItem;
+}
+
 function Repositories() {
   const { showToast } = useToast();
   const confirm = useConfirm();
@@ -81,7 +91,7 @@ function Repositories() {
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // 表单状态扩充，显式维护 http_url 与 project_id
+  // 表单状态扩充，显式维护 http_url、project_id 与产品/子系统外键
   const [formData, setFormData] = useState({
     name: '',
     url: '',
@@ -89,6 +99,8 @@ function Repositories() {
     owner_id: '' as string | number,
     branch: 'master',
     department_id: 0,
+    product_id: '' as number | '',
+    subsystem_id: '' as number | '',
     service_group: '',
     project_id: '',
     related_members: [] as string[]
@@ -97,10 +109,12 @@ function Repositories() {
   const [teams, setTeams] = useState<any[]>([]);
   const [members, setMembers] = useState<any[]>([]);
   const [filterTeam, setFilterTeam] = useState<string>('');
-  const [filterServiceGroup, setFilterServiceGroup] = useState<string>('');
+  const [filterProductId, setFilterProductId] = useState<string>('');
+  const [filterSubsystemId, setFilterSubsystemId] = useState<string>('');
   const [filterOwner, setFilterOwner] = useState<string>('');
   const [filterName, setFilterName] = useState<string>('');
-  const [subsystems, setSubsystems] = useState<any[]>([]);
+  const [products, setProducts] = useState<ArchNodeItem[]>([]);
+  const [subsystems, setSubsystems] = useState<ArchNodeItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   
   // Pagination state
@@ -109,7 +123,8 @@ function Repositories() {
 
   useEffect(() => {
     fetchRepos();
-  }, [page, filterTeam, filterServiceGroup, filterOwner, filterName]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, filterTeam, filterProductId, filterSubsystemId, filterOwner, filterName]);
 
   useEffect(() => {
     repoFetch('/api/departments')
@@ -135,12 +150,17 @@ function Repositories() {
     repoFetch('/api/arch-elements')
       .then(res => res.json())
       .then(data => {
-        const list = Array.isArray(data) ? data : [];
-        const subs = list.filter((el: any) => el.type === 'subsystem');
-        subs.sort((a: any, b: any) => (a.name_cn || '').localeCompare(b.name_cn || ''));
+        const list: ArchNodeItem[] = Array.isArray(data) ? data : [];
+        const prods = list.filter(el => el.type === 'product');
+        prods.sort((a, b) => (a.name_cn || a.identifier).localeCompare(b.name_cn || b.identifier));
+        setProducts(prods);
+
+        const subs = list.filter(el => el.type === 'subsystem');
+        subs.sort((a, b) => (a.name_cn || a.identifier).localeCompare(b.name_cn || b.identifier));
         setSubsystems(subs);
       })
       .catch(console.error);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const fetchRepos = () => {
@@ -149,7 +169,8 @@ function Repositories() {
       pageSize: pageSize.toString(),
     });
     if (filterTeam) params.append('department_id', filterTeam);
-    if (filterServiceGroup) params.append('service_group', filterServiceGroup);
+    if (filterProductId) params.append('product_id', filterProductId);
+    if (filterSubsystemId) params.append('subsystem_id', filterSubsystemId);
     if (filterOwner) params.append('owner', filterOwner);
     if (filterName) params.append('name', filterName);
 
@@ -180,6 +201,8 @@ function Repositories() {
       owner_id: members.length > 0 ? members[0].id : '',
       branch: 'master',
       department_id: teams.length > 0 ? teams[0].id : 0,
+      product_id: products.length === 1 ? products[0].id : '',
+      subsystem_id: '',
       service_group: '',
       project_id: '',
       related_members: []
@@ -191,6 +214,22 @@ function Repositories() {
   const openEditDrawer = (repo: any) => {
     const rawUrl = repo.url || '';
     const rawHttpUrl = repo.http_url || (rawUrl ? sshToHttps(rawUrl) : '');
+    let resolvedSubId: number | '' = repo.subsystem_id || '';
+    let resolvedProdId: number | '' = repo.subsystem?.parent_id || '';
+
+    if (resolvedSubId && !resolvedProdId) {
+      const foundSub = subsystems.find(s => s.id === Number(resolvedSubId));
+      if (foundSub?.parent_id) {
+        resolvedProdId = foundSub.parent_id;
+      }
+    } else if (!resolvedSubId && repo.service_group) {
+      const matches = subsystems.filter(s => s.identifier.toLowerCase() === String(repo.service_group).toLowerCase());
+      if (matches.length === 1) {
+        resolvedSubId = matches[0].id;
+        resolvedProdId = matches[0].parent_id || '';
+      }
+    }
+
     setFormData({
       name: repo.name || '',
       url: rawUrl,
@@ -198,6 +237,8 @@ function Repositories() {
       owner_id: repo.owner_id || '',
       branch: repo.branch || 'master',
       department_id: repo.department_id || (teams.length > 0 ? teams[0].id : 0),
+      product_id: resolvedProdId,
+      subsystem_id: resolvedSubId,
       service_group: repo.service_group || '',
       project_id: repo.project_id || '',
       related_members: Array.isArray(repo.related_members) ? repo.related_members : []
@@ -223,6 +264,7 @@ function Repositories() {
 
   const handleAddRepo = () => {
     setSubmitting(true);
+    const selectedSub = subsystems.find(s => s.id === Number(formData.subsystem_id));
     repoFetch('/api/repos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -233,7 +275,9 @@ function Repositories() {
         owner_id: Number(formData.owner_id) || undefined,
         branch: formData.branch,
         department_id: Number(formData.department_id),
-        service_group: formData.service_group,
+        product_id: formData.product_id ? Number(formData.product_id) : undefined,
+        subsystem_id: formData.subsystem_id ? Number(formData.subsystem_id) : undefined,
+        service_group: selectedSub ? selectedSub.identifier : formData.service_group,
         project_id: formData.project_id || undefined,
         related_members: formData.related_members
       })
@@ -257,6 +301,7 @@ function Repositories() {
 
   const handleEditRepo = () => {
     setSubmitting(true);
+    const selectedSub = subsystems.find(s => s.id === Number(formData.subsystem_id));
     repoFetch(`/api/repos/${editingRepoId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -267,7 +312,9 @@ function Repositories() {
         owner_id: Number(formData.owner_id) || undefined,
         branch: formData.branch,
         department_id: Number(formData.department_id),
-        service_group: formData.service_group,
+        product_id: formData.product_id ? Number(formData.product_id) : undefined,
+        subsystem_id: formData.subsystem_id ? Number(formData.subsystem_id) : 0,
+        service_group: selectedSub ? selectedSub.identifier : formData.service_group,
         project_id: formData.project_id,
         related_members: formData.related_members
       })
@@ -310,17 +357,34 @@ function Repositories() {
 
     const autoName = extractRepoPath(rawVal);
     const rawServiceGroup = getServiceGroupFromUrl(rawVal);
-    const autoServiceGroup = rawServiceGroup
-      ? subsystems.find(sub => sub.identifier.toLowerCase() === rawServiceGroup.toLowerCase())?.identifier || rawServiceGroup
-      : '';
 
-    setFormData(prev => ({
-      ...prev,
-      url: nextSsh,
-      http_url: nextHttps,
-      name: autoName || prev.name,
-      service_group: autoServiceGroup || prev.service_group
-    }));
+    setFormData(prev => {
+      let nextProdId = prev.product_id;
+      let nextSubId = prev.subsystem_id;
+      let nextServiceGroup = prev.service_group;
+
+      if (rawServiceGroup && !prev.subsystem_id) {
+        const candidatePool = prev.product_id
+          ? subsystems.filter(s => s.parent_id === Number(prev.product_id))
+          : subsystems;
+        const matches = candidatePool.filter(s => s.identifier.toLowerCase() === rawServiceGroup.toLowerCase());
+        if (matches.length === 1) {
+          nextSubId = matches[0].id;
+          nextProdId = matches[0].parent_id || prev.product_id;
+          nextServiceGroup = matches[0].identifier;
+        }
+      }
+
+      return {
+        ...prev,
+        url: nextSsh,
+        http_url: nextHttps,
+        name: autoName || prev.name,
+        product_id: nextProdId,
+        subsystem_id: nextSubId,
+        service_group: nextServiceGroup
+      };
+    });
   };
 
   const handleOwnerChange = (id: number | '', selectedUser?: any) => {
@@ -409,6 +473,41 @@ function Repositories() {
   const detectedProtocol = detectRepoProtocol(formData.url || formData.http_url);
   const commonBranches = ['master', 'main', 'dev', 'release'];
 
+  const productMap = new Map<number, ArchNodeItem>(products.map(p => [p.id, p]));
+  const subsystemMap = new Map<number, ArchNodeItem>(subsystems.map(s => [s.id, s]));
+
+  const visibleFilterSubsystems = filterProductId
+    ? subsystems.filter(sub => sub.parent_id === Number(filterProductId))
+    : subsystems;
+
+  const visibleFormSubsystems = formData.product_id
+    ? subsystems.filter(sub => sub.parent_id === Number(formData.product_id))
+    : [];
+
+  const handleFilterProductChange = (nextProdId: string) => {
+    setFilterProductId(nextProdId);
+    if (nextProdId && filterSubsystemId) {
+      const curSub = subsystemMap.get(Number(filterSubsystemId));
+      if (!curSub || curSub.parent_id !== Number(nextProdId)) {
+        setFilterSubsystemId('');
+      }
+    }
+    setPage(1);
+  };
+
+  const formatRepoArchLabel = (repo: any): string => {
+    const sub: ArchNodeItem | undefined = repo.subsystem || (repo.subsystem_id ? subsystemMap.get(Number(repo.subsystem_id)) : undefined);
+    if (sub) {
+      const prod = sub.parent || (sub.parent_id ? productMap.get(sub.parent_id) : undefined);
+      const subText = `${sub.name_cn || sub.identifier} [${sub.identifier}]`;
+      if (prod) {
+        return `${prod.name_cn || prod.identifier} / ${subText}`;
+      }
+      return subText;
+    }
+    return repo.service_group || '-';
+  };
+
   return (
     <div className="flex-col gap-lg w-full">
       <div className="flex-between flex-wrap gap-md">
@@ -417,11 +516,23 @@ function Repositories() {
             <option value="">全部部门</option>
             {teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
           </select>
-          <select value={filterServiceGroup} onChange={e => handleFilterChange(setFilterServiceGroup, e.target.value)} className="code-select">
-            <option value="">全部子系统</option>
-            {subsystems.map(sub => (
-              <option key={sub.id} value={sub.identifier}>{sub.identifier}</option>
+          <select value={filterProductId} onChange={e => handleFilterProductChange(e.target.value)} className="code-select">
+            <option value="">全部产品/系统</option>
+            {products.map(prod => (
+              <option key={prod.id} value={prod.id}>{prod.name_cn || prod.identifier}</option>
             ))}
+          </select>
+          <select value={filterSubsystemId} onChange={e => handleFilterChange(setFilterSubsystemId, e.target.value)} className="code-select">
+            <option value="">全部子系统</option>
+            {visibleFilterSubsystems.map(sub => {
+              const prod = sub.parent_id ? productMap.get(sub.parent_id) : undefined;
+              const label = filterProductId || !prod
+                ? `${sub.name_cn || sub.identifier} [${sub.identifier}]`
+                : `${prod.name_cn || prod.identifier} / ${sub.name_cn || sub.identifier} [${sub.identifier}]`;
+              return (
+                <option key={sub.id} value={sub.id}>{label}</option>
+              );
+            })}
           </select>
           <input type="text" placeholder="按名称过滤..." value={filterName} onChange={e => handleFilterChange(setFilterName, e.target.value)} className="code-input" />
           <input type="text" placeholder="按责任人过滤..." value={filterOwner} onChange={e => handleFilterChange(setFilterOwner, e.target.value)} className="code-input" />
@@ -474,7 +585,7 @@ function Repositories() {
                 <th>归属部门</th>
                 <th>负责人</th>
                 <th>分支</th>
-                <th>子系统</th>
+                <th>归属产品 / 子系统</th>
                 <th style={{ textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
@@ -527,7 +638,7 @@ function Repositories() {
                       )}
                     </td>
                     <td><span className="code-badge code-badge--muted">{repo.branch}</span></td>
-                    <td>{repo.service_group || '-'}</td>
+                    <td>{formatRepoArchLabel(repo)}</td>
                     <td style={{ textAlign: 'right' }}>
                       <div className="flex-center gap-xs" style={{ justifyContent: 'flex-end' }}>
                         <button type="button" className="btn btn-secondary" onClick={() => openEditDrawer(repo)} style={{ padding: '4px 8px', fontSize: 12 }}>编辑</button>
@@ -840,17 +951,55 @@ function Repositories() {
 
               <div>
                 <label style={labelStyle}>
+                  <span>归属产品/系统 <span style={{ color: '#ef4444' }}>*</span></span>
+                </label>
+                <select
+                  required
+                  value={formData.product_id}
+                  onChange={e => {
+                    const nextProd = e.target.value ? Number(e.target.value) : '';
+                    setFormData({
+                      ...formData,
+                      product_id: nextProd,
+                      subsystem_id: '',
+                      service_group: ''
+                    });
+                  }}
+                  style={inputStyle}
+                >
+                  <option value="">-- 请选择归属产品/系统 --</option>
+                  {products.map(prod => (
+                    <option key={prod.id} value={prod.id}>{prod.name_cn || prod.identifier}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div style={{ gridColumn: 'span 2' }}>
+                <label style={labelStyle}>
                   <span>归属子系统 <span style={{ color: '#ef4444' }}>*</span></span>
                 </label>
                 <select
                   required
-                  value={formData.service_group}
-                  onChange={e => setFormData({ ...formData, service_group: e.target.value })}
+                  disabled={!formData.product_id}
+                  value={formData.subsystem_id}
+                  onChange={e => {
+                    const nextSubId = e.target.value ? Number(e.target.value) : '';
+                    const sub = nextSubId ? subsystemMap.get(Number(nextSubId)) : undefined;
+                    setFormData({
+                      ...formData,
+                      subsystem_id: nextSubId,
+                      service_group: sub ? sub.identifier : ''
+                    });
+                  }}
                   style={inputStyle}
                 >
-                  <option value="">-- 请选择归属子系统 --</option>
-                  {subsystems.map(sub => (
-                    <option key={sub.id} value={sub.identifier}>{sub.identifier}</option>
+                  <option value="">
+                    {formData.product_id ? '-- 请选择归属子系统 --' : '-- 请先选择归属产品/系统 --'}
+                  </option>
+                  {visibleFormSubsystems.map(sub => (
+                    <option key={sub.id} value={sub.id}>
+                      {sub.name_cn || sub.identifier} [{sub.identifier}]
+                    </option>
                   ))}
                 </select>
               </div>

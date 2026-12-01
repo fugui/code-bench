@@ -16,24 +16,41 @@ const (
 	AuditLevelP0 = commonModels.AuditLevelP0
 	AuditLevelP1 = commonModels.AuditLevelP1
 	AuditLevelP2 = commonModels.AuditLevelP2
+
+	ArchTypeProduct   = "product"
+	ArchTypeSubsystem = "subsystem"
+	ArchTypeGroup     = "group"
+	ArchTypeModule    = "module"
+
+	DefaultProductIdentifier = "PRODUCT_A"
+	DefaultProductNameCn     = "产品 A"
+	DefaultProductNameEn     = "Product A"
+
+	ArtifactArchSCH = "SCH"
+	ArtifactArchLCH = "LCH"
+	ArtifactArchMCH = "MCH"
+	ArtifactArchDHH = "DHH"
 )
 
 type Repository struct {
-	ID             uint           `gorm:"primaryKey" json:"id"`
-	DepartmentID   uint           `json:"department_id"`
-	Department     Department     `gorm:"foreignKey:DepartmentID" json:"department"`
-	Name           string         `gorm:"uniqueIndex;not null" json:"name"`
-	ProjectID      string         `gorm:"default:''" json:"project_id"` // 三方系统中的项目 ID (用于 API 交互)
-	URL            string         `gorm:"not null" json:"url"`          // 仓库 SSH URL 克隆地址
-	HTTPURL        string         `gorm:"default:''" json:"http_url"`   // 仓库 HTTP/HTTPS URL 访问地址
-	OwnerID        uint           `json:"owner_id"`
-	Owner          User           `gorm:"foreignKey:OwnerID" json:"owner"`
-	Branch         string         `gorm:"default:master" json:"branch"`  // 主干分支 (默认 master)
-	ServiceGroup   string         `gorm:"size:30" json:"service_group"`  // 归属子系统 (如模块分组)
-	RelatedMembers datatypes.JSON `json:"related_members"`               // 相关人员 ID 列表 (分析结果将抄送给他们)
-	IsActive       bool           `gorm:"default:true" json:"is_active"` // 是否启用
-	LastCommitHash string         `json:"last_commit_hash"`              // 最后一次同步提交的 hash 值
-	CreatedAt      time.Time      `json:"created_at"`
+	ID             uint                 `gorm:"primaryKey" json:"id"`
+	DepartmentID   uint                 `json:"department_id"`
+	Department     Department           `gorm:"foreignKey:DepartmentID" json:"department"`
+	Name           string               `gorm:"uniqueIndex;not null" json:"name"`
+	ProjectID      string               `gorm:"default:''" json:"project_id"` // 三方系统中的项目 ID (用于 API 交互)
+	URL            string               `gorm:"not null" json:"url"`          // 仓库 SSH URL 克隆地址
+	HTTPURL        string               `gorm:"default:''" json:"http_url"`   // 仓库 HTTP/HTTPS URL 访问地址
+	OwnerID        uint                 `json:"owner_id"`
+	Owner          User                 `gorm:"foreignKey:OwnerID" json:"owner"`
+	Branch         string               `gorm:"default:master" json:"branch"`          // 主干分支 (默认 master)
+	ProductID      *uint                `gorm:"-" json:"product_id,omitempty"`         // 入参辅助消歧字段（不落库）
+	SubsystemID    *uint                `gorm:"index" json:"subsystem_id"`             // 归属子系统 architecture_elements.id
+	Subsystem      *ArchitectureElement `gorm:"foreignKey:SubsystemID" json:"subsystem,omitempty"`
+	ServiceGroup   string               `gorm:"size:30" json:"service_group"`          // 归属子系统标识快照
+	RelatedMembers datatypes.JSON       `json:"related_members"`                       // 相关人员 ID 列表 (分析结果将抄送给他们)
+	IsActive       bool                 `gorm:"default:true" json:"is_active"`         // 是否启用
+	LastCommitHash string               `json:"last_commit_hash"`                      // 最后一次同步提交的 hash 值
+	CreatedAt      time.Time            `json:"created_at"`
 }
 
 type ArchitectureElement struct {
@@ -41,13 +58,16 @@ type ArchitectureElement struct {
 	Identifier   string               `gorm:"not null" json:"identifier"`
 	NameCn       string               `gorm:"not null" json:"name_cn"`
 	NameEn       string               `gorm:"not null" json:"name_en"`
-	Type         string               `gorm:"not null" json:"type"` // "subsystem" | "group" | "module"
+	Type         string               `gorm:"not null" json:"type"` // "product" | "subsystem" | "group" | "module"
 	ParentID     *uint                `json:"parent_id"`
 	Parent       *ArchitectureElement `gorm:"foreignKey:ParentID" json:"parent,omitempty"`
 	OwnerID      *uint                `json:"owner_id"`
 	Owner        *User                `gorm:"foreignKey:OwnerID" json:"owner,omitempty"`
 	RepoID       *uint                `json:"repo_id"`
 	Repo         *Repository          `gorm:"foreignKey:RepoID" json:"repo,omitempty"`
+	BuildDir     string               `gorm:"size:255;default:''" json:"build_dir"`  // 代码构建目录（已清洗 ./ 与 / 前缀）
+	Artifacts    string               `gorm:"type:text;default:''" json:"artifacts"` // 构建产物列表（分号分隔 name:ARCH）
+	FDCode       string               `gorm:"size:10;default:''" json:"fd_code"`     // 所属职能域编码（如 FD0102）
 	Subdirectory string               `gorm:"default:''" json:"subdirectory"`
 	Description  string               `gorm:"default:''" json:"description"`
 	CreatedAt    time.Time            `json:"created_at"`

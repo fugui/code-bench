@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -131,30 +132,93 @@ func extractURLSegments(rawURL string) []string {
 	return segments
 }
 
-// resolveSubsystem 校验并解析子系统架构元素：
-// 1. 优先校验传入的 subsystemStr 是否在架构元素中存在（匹配 identifier, name_cn, name_en）；
-// 2. 若不存在或为空，则尝试从 Repo URL 的各级路径段进行默认匹配（优先倒数第二段，再尝试其余路径段）；
-// 3. 若均无法匹配到已有的 subsystem 架构元素，则返回错误。
-func resolveSubsystem(subsystemStr string, repoURL string) (*models.ArchitectureElement, error) {
-	subsystemStr = strings.TrimSpace(subsystemStr)
+var ErrAmbiguousSubsystem = errors.New("ambiguous subsystem")
 
-	// 1. 若提供了子系统名称/标识符，优先匹配已有的架构元素
-	if subsystemStr != "" {
+// resolveSubsystemWithContext 校验并解析子系统架构元素：
+// 1. 若明确指定 subsystemID，直接精确校验该子系统（及可选 productID 归属关系）；
+// 2. 若指定 productID 或 productStr，先锁定所属产品节点再在产品子树下解析 subsystemStr；
+// 3. 若未指定产品上下文，跨产品命中超过 1 个同名子系统时返回 ErrAmbiguousSubsystem 拦截；
+// 4. 若仍未命中且提供 repoURL，尝试从 URL 路径段推导匹配（可利用前序路径段命中产品辅助消歧）。
+func resolveSubsystemWithContext(productID *uint, productStr string, subsystemID *uint, subsystemStr string, repoURL string) (*models.ArchitectureElement, error) {
+	if subsystemID != nil && *subsystemID > 0 {
 		var elem models.ArchitectureElement
-		if err := database.DB.Where("type = ? AND (LOWER(identifier) = LOWER(?) OR LOWER(name_cn) = LOWER(?) OR LOWER(name_en) = LOWER(?))", "subsystem", subsystemStr, subsystemStr, subsystemStr).First(&elem).Error; err == nil {
-			return &elem, nil
+		if err := database.DB.Where("id = ? AND type = ?", *subsystemID, models.ArchTypeSubsystem).First(&elem).Error; err != nil {
+			return nil, fmt.Errorf("所选子系统不存在")
+		}
+		if productID != nil && *productID > 0 && (elem.ParentID == nil || *elem.ParentID != *productID) {
+			return nil, fmt.Errorf("所选子系统与归属产品/系统不匹配")
+		}
+		return &elem, nil
+	}
+
+	var targetProductID *uint
+	if productID != nil && *productID > 0 {
+		var prod models.ArchitectureElement
+		if err := database.DB.Where("id = ? AND type = ?", *productID, models.ArchTypeProduct).First(&prod).Error; err != nil {
+			return nil, fmt.Errorf("归属产品/系统不存在")
+		}
+		targetProductID = &prod.ID
+	} else if trimmedProd := strings.TrimSpace(productStr); trimmedProd != "" {
+		var prod models.ArchitectureElement
+		if err := database.DB.Where(
+			"type = ? AND (LOWER(identifier) = LOWER(?) OR LOWER(name_cn) = LOWER(?) OR LOWER(name_en) = LOWER(?))",
+			models.ArchTypeProduct, trimmedProd, trimmedProd, trimmedProd,
+		).First(&prod).Error; err != nil {
+			return nil, fmt.Errorf("归属产品/系统 %q 不存在", trimmedProd)
+		}
+		targetProductID = &prod.ID
+	}
+
+	findSubsystemMatches := func(key string, prodID *uint) ([]models.ArchitectureElement, error) {
+		var matches []models.ArchitectureElement
+		q := database.DB.Where(
+			"type = ? AND (LOWER(identifier) = LOWER(?) OR LOWER(name_cn) = LOWER(?) OR LOWER(name_en) = LOWER(?))",
+			models.ArchTypeSubsystem, key, key, key,
+		)
+		if prodID != nil {
+			q = q.Where("parent_id = ?", *prodID)
+		}
+		if err := q.Order("id ASC").Find(&matches).Error; err != nil {
+			return nil, err
+		}
+		return matches, nil
+	}
+
+	subsystemStr = strings.TrimSpace(subsystemStr)
+	if subsystemStr != "" {
+		matches, err := findSubsystemMatches(subsystemStr, targetProductID)
+		if err != nil {
+			return nil, err
+		}
+		if len(matches) == 1 {
+			return &matches[0], nil
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("%w: 归属子系统 '%s' 在多个产品/系统下重名，请明确指定归属产品/系统", ErrAmbiguousSubsystem, subsystemStr)
 		}
 	}
 
-	// 2. 若校验不通过，尝试从 Repo URL 中提取路径段推导匹配
 	segments := extractURLSegments(repoURL)
 	if len(segments) > 0 {
+		var urlProductID *uint
+		if targetProductID == nil {
+			for _, seg := range segments {
+				var prodMatches []models.ArchitectureElement
+				if err := database.DB.Where(
+					"type = ? AND (LOWER(identifier) = LOWER(?) OR LOWER(name_cn) = LOWER(?) OR LOWER(name_en) = LOWER(?))",
+					models.ArchTypeProduct, seg, seg, seg,
+				).Find(&prodMatches).Error; err == nil && len(prodMatches) == 1 {
+					id := prodMatches[0].ID
+					urlProductID = &id
+					break
+				}
+			}
+		}
+
 		var candidates []string
-		// 优先倒数第二段（通常是 service_group / subsystem 名）
 		if len(segments) >= 2 {
 			candidates = append(candidates, segments[len(segments)-2])
 		}
-		// 其次其余路径段（从后往前）
 		for i := len(segments) - 1; i >= 0; i-- {
 			if len(segments) >= 2 && i == len(segments)-2 {
 				continue
@@ -163,9 +227,26 @@ func resolveSubsystem(subsystemStr string, repoURL string) (*models.Architecture
 		}
 
 		for _, cand := range candidates {
-			var elem models.ArchitectureElement
-			if err := database.DB.Where("type = ? AND (LOWER(identifier) = LOWER(?) OR LOWER(name_cn) = LOWER(?) OR LOWER(name_en) = LOWER(?))", "subsystem", cand, cand, cand).First(&elem).Error; err == nil {
-				return &elem, nil
+			matches, err := findSubsystemMatches(cand, targetProductID)
+			if err != nil {
+				return nil, err
+			}
+			if len(matches) == 1 {
+				return &matches[0], nil
+			}
+			if len(matches) > 1 {
+				if urlProductID != nil {
+					var filtered []models.ArchitectureElement
+					for _, m := range matches {
+						if m.ParentID != nil && *m.ParentID == *urlProductID {
+							filtered = append(filtered, m)
+						}
+					}
+					if len(filtered) == 1 {
+						return &filtered[0], nil
+					}
+				}
+				return nil, fmt.Errorf("%w: URL 推导的子系统 '%s' 在多个产品/系统下重名，请明确指定归属产品/系统", ErrAmbiguousSubsystem, cand)
 			}
 		}
 	}
@@ -298,6 +379,8 @@ func GetRepos(c *gin.Context) {
 	if deptID == "" {
 		deptID = c.Query("team_id")
 	}
+	productID := strings.TrimSpace(c.Query("product_id"))
+	subsystemID := strings.TrimSpace(c.Query("subsystem_id"))
 	serviceGroup := c.Query("service_group")
 	owner := c.Query("owner")
 	repoName := c.Query("name")
@@ -317,6 +400,14 @@ func GetRepos(c *gin.Context) {
 	if deptID != "" {
 		query = query.Where("repositories.department_id = ?", deptID)
 	}
+	if subsystemID != "" {
+		query = query.Where("repositories.subsystem_id = ?", subsystemID)
+	} else if productID != "" {
+		subQuery := database.DB.Model(&models.ArchitectureElement{}).
+			Select("id").
+			Where("type = ? AND parent_id = ?", models.ArchTypeSubsystem, productID)
+		query = query.Where("repositories.subsystem_id IN (?)", subQuery)
+	}
 	if serviceGroup != "" {
 		query = query.Where("repositories.service_group = ?", serviceGroup)
 	}
@@ -333,7 +424,7 @@ func GetRepos(c *gin.Context) {
 
 	var repos []models.Repository
 	offset := (page - 1) * pageSize
-	query.Preload("Department").Preload("Owner").Offset(offset).Limit(pageSize).Find(&repos)
+	query.Preload("Department").Preload("Owner").Preload("Subsystem").Preload("Subsystem.Parent").Offset(offset).Limit(pageSize).Find(&repos)
 
 	totalPages := int((total + int64(pageSize) - 1) / int64(pageSize))
 
@@ -465,13 +556,17 @@ func CreateRepo(c *gin.Context) {
 		return
 	}
 
-	// 校验并匹配归属子系统架构元素
-	var matchedArchElem *models.ArchitectureElement
-	if repo.ServiceGroup != "" || repo.URL != "" {
-		if elem, err := resolveSubsystem(repo.ServiceGroup, repo.URL); err == nil {
+	// 校验并匹配归属子系统架构元素（支持跨产品消歧）
+	hasExplicitSubsys := (repo.SubsystemID != nil && *repo.SubsystemID > 0) || strings.TrimSpace(repo.ServiceGroup) != ""
+	if hasExplicitSubsys || repo.URL != "" {
+		if elem, err := resolveSubsystemWithContext(repo.ProductID, "", repo.SubsystemID, repo.ServiceGroup, repo.URL); err == nil {
+			repo.SubsystemID = &elem.ID
 			repo.ServiceGroup = elem.Identifier
-			matchedArchElem = elem
-		} else if repo.ServiceGroup != "" {
+		} else if hasExplicitSubsys || errors.Is(err, ErrAmbiguousSubsystem) {
+			if errors.Is(err, ErrAmbiguousSubsystem) || (repo.SubsystemID != nil && *repo.SubsystemID > 0) || (repo.ProductID != nil && *repo.ProductID > 0) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("归属子系统 '%s' 在架构元素中不存在，且无法从 URL 自动识别匹配", repo.ServiceGroup)})
 			return
 		}
@@ -521,14 +616,8 @@ func CreateRepo(c *gin.Context) {
 		return
 	}
 
-	// 关联子系统架构元素
-	if matchedArchElem != nil {
-		matchedArchElem.RepoID = &repo.ID
-		database.DB.Save(matchedArchElem)
-	}
-
-	// Reload with associations to get Owner and Department details for sync
-	database.DB.Preload("Department").Preload("Owner").First(&repo, repo.ID)
+	// Reload with associations to get Owner, Department, and Subsystem/Product details
+	database.DB.Preload("Department").Preload("Owner").Preload("Subsystem").Preload("Subsystem.Parent").First(&repo, repo.ID)
 
 	commonAudit.SetAuditContext(c, "repo", "create", models.AuditLevelP1,
 		fmt.Sprintf("接入了代码仓: %s (%s)", repo.Name, repo.URL),
@@ -583,6 +672,8 @@ func UpdateRepo(c *gin.Context) {
 		Branch         *string   `json:"branch"`
 		DepartmentID   *uint     `json:"department_id"`
 		TeamID         *uint     `json:"team_id"`
+		ProductID      *uint     `json:"product_id"`
+		SubsystemID    *uint     `json:"subsystem_id"`
 		ServiceGroup   *string   `json:"service_group"`
 		RelatedMembers *[]string `json:"related_members"`
 		ProjectID      *string   `json:"project_id"`
@@ -662,21 +753,30 @@ func UpdateRepo(c *gin.Context) {
 	} else if input.TeamID != nil {
 		updates["department_id"] = *input.TeamID
 	}
-	if input.ServiceGroup != nil {
+	if input.SubsystemID != nil || input.ServiceGroup != nil {
 		targetURL := repo.URL
 		if input.URL != nil {
 			targetURL = *input.URL
 		}
-		if *input.ServiceGroup != "" {
-			elem, err := resolveSubsystem(*input.ServiceGroup, targetURL)
+		hasValidSubID := input.SubsystemID != nil && *input.SubsystemID > 0
+		sgVal := ""
+		if input.ServiceGroup != nil {
+			sgVal = strings.TrimSpace(*input.ServiceGroup)
+		}
+		if hasValidSubID || sgVal != "" {
+			elem, err := resolveSubsystemWithContext(input.ProductID, "", input.SubsystemID, sgVal, targetURL)
 			if err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("归属子系统 '%s' 在架构元素中不存在，且无法从 URL 自动识别匹配", *input.ServiceGroup)})
+				if errors.Is(err, ErrAmbiguousSubsystem) || hasValidSubID || (input.ProductID != nil && *input.ProductID > 0) {
+					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("归属子系统 '%s' 在架构元素中不存在，且无法从 URL 自动识别匹配", sgVal)})
 				return
 			}
+			updates["subsystem_id"] = elem.ID
 			updates["service_group"] = elem.Identifier
-			elem.RepoID = &repo.ID
-			database.DB.Save(elem)
 		} else {
+			updates["subsystem_id"] = nil
 			updates["service_group"] = ""
 		}
 	}
@@ -733,7 +833,7 @@ func UpdateRepo(c *gin.Context) {
 	}
 
 	// Reload with associations
-	database.DB.Preload("Department").Preload("Owner").First(&repo, id)
+	database.DB.Preload("Department").Preload("Owner").Preload("Subsystem").Preload("Subsystem.Parent").First(&repo, id)
 
 	commonAudit.SetAuditContext(c, "repo", "update", models.AuditLevelP1,
 		fmt.Sprintf("修改了代码仓: %s (%s)", repo.Name, repo.URL),
@@ -745,7 +845,7 @@ func UpdateRepo(c *gin.Context) {
 
 func ExportRepos(c *gin.Context) {
 	var repos []models.Repository
-	database.DB.Preload("Department").Preload("Owner").Find(&repos)
+	database.DB.Preload("Department").Preload("Owner").Preload("Subsystem").Preload("Subsystem.Parent").Find(&repos)
 
 	c.Header("Content-Type", "text/csv; charset=utf-8")
 	c.Header("Content-Disposition", "attachment; filename=repositories.csv")
@@ -755,7 +855,7 @@ func ExportRepos(c *gin.Context) {
 	writer := csv.NewWriter(c.Writer)
 	defer writer.Flush()
 
-	writer.Write([]string{"ID", "代码仓名称", "Repo URL", "归属部门", "负责人ID", "负责人姓名", "分支", "服务组", "创建时间"})
+	writer.Write([]string{"ID", "代码仓名称", "Repo URL", "归属部门", "负责人ID", "负责人姓名", "分支", "归属产品", "服务组", "创建时间"})
 	for _, r := range repos {
 		deptName := ""
 		if r.Department.Name != "" {
@@ -770,6 +870,13 @@ func ExportRepos(c *gin.Context) {
 				ownerIDStr = r.Owner.Email
 			}
 		}
+		productName := ""
+		if r.Subsystem != nil && r.Subsystem.Parent != nil {
+			productName = r.Subsystem.Parent.NameCn
+			if productName == "" {
+				productName = r.Subsystem.Parent.Identifier
+			}
+		}
 		writer.Write([]string{
 			fmt.Sprintf("%d", r.ID),
 			r.Name,
@@ -778,6 +885,7 @@ func ExportRepos(c *gin.Context) {
 			ownerIDStr,
 			ownerName,
 			r.Branch,
+			productName,
 			r.ServiceGroup,
 			r.CreatedAt.Format("2006-01-02 15:04:05"),
 		})
@@ -905,6 +1013,13 @@ func ImportRepos(c *gin.Context) {
 			return ""
 		}
 
+		productName := getField("产品")
+		if productName == "" {
+			productName = getField("归属产品")
+		}
+		if productName == "" {
+			productName = getField("产品/系统")
+		}
 		subsystem := getField("子系统")
 		ownerName := getField("田主")
 		repoName := getField("代码仓")
@@ -960,13 +1075,14 @@ func ImportRepos(c *gin.Context) {
 			continue
 		}
 
-		// 校验并匹配归属子系统：若不存在则尝试从 URL 匹配，若匹配不成功则拒绝导入
-		archElem, err := resolveSubsystem(subsystem, repoURL)
+		// 校验并匹配归属子系统：支持可选产品列消歧，若不存在或跨产品歧义则拒绝导入
+		archElem, err := resolveSubsystemWithContext(nil, productName, nil, subsystem, repoURL)
 		if err != nil {
-			log.Printf("Line %d: Subsystem validation failed for repo %s (subsystem: %q, url: %s): %v. Row rejected/skipped.", lineNum+2, repoName, subsystem, repoURL, err)
+			log.Printf("Line %d: Subsystem validation failed for repo %s (product: %q, subsystem: %q, url: %s): %v. Row rejected/skipped.", lineNum+2, repoName, productName, subsystem, repoURL, err)
 			continue
 		}
 		resolvedSubsystem := archElem.Identifier
+		resolvedSubsystemID := archElem.ID
 
 		// 校验远端仓库是否存在，并拉取最新 ProjectID、HTTP URL 等
 		projectID, remoteSSHURL, httpURL, err := fetchRepoDetailRemote(repoURL, headers)
@@ -998,13 +1114,12 @@ func ImportRepos(c *gin.Context) {
 			ProjectID:    projectID,
 			OwnerID:      user.ID,
 			Branch:       branch,
+			SubsystemID:  &resolvedSubsystemID,
 			ServiceGroup: resolvedSubsystem,
 			IsActive:     true,
 		}
 		if err := database.DB.Create(&repo).Error; err == nil {
 			successCount++
-			archElem.RepoID = &repo.ID
-			database.DB.Save(archElem)
 		} else {
 			log.Printf("Line %d: Failed to create repository %s: %v", lineNum+2, repoName, err)
 		}

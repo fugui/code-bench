@@ -5,23 +5,24 @@ import MemberSearchSelect from '../components/MemberSearchSelect';
 import './ArchitectureTab.css';
 
 import { AUTH_TOKEN_KEY } from '../config';
-import { 
-  ChevronRight, 
-  ChevronDown, 
-  Plus, 
-  Edit, 
-  Trash2, 
-  Folder, 
-  FolderOpen, 
-  FileCode, 
+import {
+  ChevronRight,
+  ChevronDown,
+  Plus,
+  Edit,
+  Trash2,
+  Folder,
+  FolderOpen,
+  FileCode,
   Cpu,
+  Layers,
   Search,
   User,
   GitBranch,
   BookOpen
 } from 'lucide-react';
 
-interface User {
+interface UserItem {
   id: number;
   username: string;
   name: string;
@@ -37,20 +38,40 @@ interface Repository {
   last_commit_hash?: string;
 }
 
+type ArchNodeType = 'product' | 'subsystem' | 'group' | 'module';
+
 interface ArchElement {
   id: number;
   identifier: string;
   name_cn: string;
   name_en: string;
-  type: 'subsystem' | 'group' | 'module';
+  type: ArchNodeType;
   parent_id: number | null;
   owner_id: number | null;
   repo_id: number | null;
+  build_dir: string;
+  artifacts: string;
+  fd_code: string;
   subdirectory: string;
   description: string;
-  owner?: User;
+  owner?: UserItem;
   repo?: Repository;
   children?: ArchElement[];
+}
+
+function getTypeLabel(type: ArchNodeType | string): string {
+  switch (type) {
+    case 'product':
+      return '产品/系统';
+    case 'subsystem':
+      return '子系统';
+    case 'group':
+      return '功能组';
+    case 'module':
+      return '功能模块';
+    default:
+      return type;
+  }
 }
 
 function ArchitectureTab() {
@@ -61,17 +82,20 @@ function ArchitectureTab() {
   const [selectedNode, setSelectedNode] = useState<ArchElement | null>(null);
   const [expandedNodes, setExpandedNodes] = useState<Record<number, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
-  
+
   // Drawer state
   const [drawerMode, setDrawerMode] = useState<'add' | 'edit' | null>(null);
   const [formData, setFormData] = useState({
     identifier: '',
     name_cn: '',
     name_en: '',
-    type: 'subsystem' as 'subsystem' | 'group' | 'module',
+    type: 'product' as ArchNodeType,
     parent_id: '' as number | '',
     owner_id: '' as number | '',
     repo_id: '' as number | '',
+    build_dir: '',
+    artifacts: '',
+    fd_code: '',
     subdirectory: '',
     description: ''
   });
@@ -89,6 +113,7 @@ function ArchitectureTab() {
 
   useEffect(() => {
     fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const fetchData = async () => {
@@ -138,12 +163,15 @@ function ArchitectureTab() {
   useEffect(() => {
     if (!searchQuery.trim()) return;
     const toExpand: Record<number, boolean> = {};
-    
+    const q = searchQuery.toLowerCase();
+
     const findAndExpand = (node: ArchElement, path: number[]): boolean => {
-      const match = node.name_cn.toLowerCase().includes(searchQuery.toLowerCase()) || 
-                    node.name_en.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                    node.identifier.toLowerCase().includes(searchQuery.toLowerCase());
-      
+      const match =
+        node.name_cn.toLowerCase().includes(q) ||
+        node.name_en.toLowerCase().includes(q) ||
+        node.identifier.toLowerCase().includes(q) ||
+        (node.fd_code || '').toLowerCase().includes(q);
+
       let childMatch = false;
       if (node.children) {
         node.children.forEach(c => {
@@ -164,6 +192,7 @@ function ArchitectureTab() {
 
     treeData.forEach(root => findAndExpand(root, []));
     setExpandedNodes(prev => ({ ...prev, ...toExpand }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchQuery, elements]);
 
   const toggleExpand = (id: number, e: React.MouseEvent) => {
@@ -172,7 +201,6 @@ function ArchitectureTab() {
   };
 
   const selectNode = (node: ArchElement) => {
-    // Resolve full details (including repo/owner which might be dynamically changed)
     const fresh = elements.find(el => el.id === node.id);
     setSelectedNode(fresh || node);
   };
@@ -182,7 +210,9 @@ function ArchitectureTab() {
     if (!node) return [];
     const path: ArchElement[] = [];
     let current: ArchElement | undefined = node;
-    while (current) {
+    const visited = new Set<number>();
+    while (current && !visited.has(current.id)) {
+      visited.add(current.id);
       path.unshift(current);
       if (current.parent_id) {
         current = elements.find(el => el.id === current!.parent_id);
@@ -223,19 +253,57 @@ function ArchitectureTab() {
     }
   };
 
+  // Filters for potential parents by target type (and exclude self/descendants)
+  const getPotentialParents = (targetType: ArchNodeType, excludeSelfId: number | null = editingId): ArchElement[] => {
+    if (targetType === 'product') return [];
+
+    const descendants = new Set<number>();
+    if (excludeSelfId) {
+      const findDescendants = (id: number) => {
+        elements.forEach(el => {
+          if (el.parent_id === id && !descendants.has(el.id)) {
+            descendants.add(el.id);
+            findDescendants(el.id);
+          }
+        });
+      };
+      findDescendants(excludeSelfId);
+    }
+
+    return elements.filter(el => {
+      if (excludeSelfId && (el.id === excludeSelfId || descendants.has(el.id))) {
+        return false;
+      }
+      if (targetType === 'subsystem') return el.type === 'product';
+      if (targetType === 'group') return el.type === 'subsystem' || el.type === 'group';
+      if (targetType === 'module') return el.type === 'group' || el.type === 'subsystem';
+      return false;
+    });
+  };
+
   // Form setup for add/edit
-  const openAdd = (parentId: number | null = null, typeSuggestion?: 'subsystem' | 'group' | 'module') => {
-    let resolvedType: 'subsystem' | 'group' | 'module' = 'subsystem';
-    
+  const openAdd = (parentId: number | null = null, typeSuggestion?: ArchNodeType) => {
+    let resolvedType: ArchNodeType = 'product';
+
     if (parentId) {
       const parent = elements.find(el => el.id === parentId);
       if (parent) {
-        resolvedType = parent.type === 'subsystem' ? 'group' : 'module';
+        if (parent.type === 'product') resolvedType = 'subsystem';
+        else if (parent.type === 'subsystem') resolvedType = 'group';
+        else resolvedType = 'module';
       }
     }
 
     if (typeSuggestion) {
       resolvedType = typeSuggestion;
+    }
+
+    let resolvedParentId: number | '' = parentId || '';
+    if (!resolvedParentId && resolvedType !== 'product') {
+      const candidates = getPotentialParents(resolvedType, null);
+      if (candidates.length === 1) {
+        resolvedParentId = candidates[0].id;
+      }
     }
 
     setEditingId(null);
@@ -244,9 +312,12 @@ function ArchitectureTab() {
       name_cn: '',
       name_en: '',
       type: resolvedType,
-      parent_id: parentId || '',
+      parent_id: resolvedType === 'product' ? '' : resolvedParentId,
       owner_id: '',
       repo_id: '',
+      build_dir: '',
+      artifacts: '',
+      fd_code: '',
       subdirectory: '',
       description: ''
     });
@@ -263,19 +334,40 @@ function ArchitectureTab() {
       parent_id: node.parent_id || '',
       owner_id: node.owner_id || '',
       repo_id: node.repo_id || '',
+      build_dir: node.build_dir || '',
+      artifacts: node.artifacts || '',
+      fd_code: node.fd_code || '',
       subdirectory: node.subdirectory || '',
       description: node.description || ''
     });
     setDrawerMode('edit');
   };
 
+  const handleTypeChange = (nextType: ArchNodeType) => {
+    if (nextType === 'product') {
+      setFormData(prev => ({ ...prev, type: nextType, parent_id: '' }));
+      return;
+    }
+    const candidates = getPotentialParents(nextType);
+    const curParentValid = formData.parent_id !== '' && candidates.some(p => p.id === Number(formData.parent_id));
+    let nextParentId: number | '' = curParentValid ? formData.parent_id : '';
+    if (!curParentValid && candidates.length === 1) {
+      nextParentId = candidates[0].id;
+    }
+    setFormData(prev => ({ ...prev, type: nextType, parent_id: nextParentId }));
+  };
+
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    // Force Identifier validation to Uppercase
     const cleanIdentifier = formData.identifier.trim().toUpperCase();
     if (!/^[A-Z0-9_-]+$/.test(cleanIdentifier)) {
       showToast('标识名称必须由大写英文字母、数字、下划线或连字符组成。', 'error');
+      return;
+    }
+
+    if (formData.type !== 'product' && !formData.parent_id) {
+      showToast(`${getTypeLabel(formData.type)}必须选择父级架构元素。`, 'error');
       return;
     }
 
@@ -284,9 +376,12 @@ function ArchitectureTab() {
       name_cn: formData.name_cn.trim(),
       name_en: formData.name_en.trim(),
       type: formData.type,
-      parent_id: formData.parent_id ? Number(formData.parent_id) : null,
+      parent_id: formData.type === 'product' ? null : (formData.parent_id ? Number(formData.parent_id) : null),
       owner_id: formData.owner_id ? Number(formData.owner_id) : null,
       repo_id: formData.repo_id ? Number(formData.repo_id) : null,
+      build_dir: formData.build_dir.trim(),
+      artifacts: formData.artifacts.trim(),
+      fd_code: formData.fd_code.trim().toUpperCase(),
       subdirectory: formData.subdirectory.trim(),
       description: formData.description.trim()
     };
@@ -306,8 +401,7 @@ function ArchitectureTab() {
         showToast(editingId ? '基本信息更新成功' : '新增架构元素成功', 'success');
         setDrawerMode(null);
         fetchData();
-        
-        // Auto-select or update select node
+
         if (editingId) {
           if (selectedNode && selectedNode.id === editingId) {
             setSelectedNode(data);
@@ -326,8 +420,10 @@ function ArchitectureTab() {
   };
 
   // Node icon resolver
-  const getNodeIcon = (type: 'subsystem' | 'group' | 'module', isExpanded?: boolean) => {
+  const getNodeIcon = (type: ArchNodeType, isExpanded?: boolean) => {
     switch (type) {
+      case 'product':
+        return <Layers size={16} style={{ color: 'var(--color-primary)', flexShrink: 0 }} />;
       case 'subsystem':
         return <Cpu size={16} style={{ color: 'var(--color-primary)', flexShrink: 0 }} />;
       case 'group':
@@ -344,6 +440,8 @@ function ArchitectureTab() {
   // Node type badge translator
   const getTypeBadge = (type: string) => {
     switch (type) {
+      case 'product':
+        return <span className="code-badge code-badge--purple">产品/系统</span>;
       case 'subsystem':
         return <span className="code-badge code-badge--primary">子系统</span>;
       case 'group':
@@ -360,19 +458,21 @@ function ArchitectureTab() {
     const hasChildren = node.children && node.children.length > 0;
     const isExpanded = !!expandedNodes[node.id];
     const isSelected = selectedNode?.id === node.id;
+    const q = searchQuery.trim().toLowerCase();
 
-    // Filter node matching search query
-    const match = !searchQuery.trim() || 
-                  node.name_cn.toLowerCase().includes(searchQuery.toLowerCase()) || 
-                  node.name_en.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                  node.identifier.toLowerCase().includes(searchQuery.toLowerCase());
+    const match = !q ||
+      node.name_cn.toLowerCase().includes(q) ||
+      node.name_en.toLowerCase().includes(q) ||
+      node.identifier.toLowerCase().includes(q) ||
+      (node.fd_code || '').toLowerCase().includes(q);
 
     const hasMatchingDescendant = (n: ArchElement): boolean => {
       if (!n.children) return false;
-      return n.children.some(c => 
-        c.name_cn.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        c.name_en.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        c.identifier.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      return n.children.some(c =>
+        c.name_cn.toLowerCase().includes(q) ||
+        c.name_en.toLowerCase().includes(q) ||
+        c.identifier.toLowerCase().includes(q) ||
+        (c.fd_code || '').toLowerCase().includes(q) ||
         hasMatchingDescendant(c)
       );
     };
@@ -388,7 +488,6 @@ function ArchitectureTab() {
           style={{ paddingLeft: `${depth * 1.25 + 0.75}rem` }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flex: 1, minWidth: 0 }}>
-            {/* Collapse indicator */}
             <span
               onClick={(e) => toggleExpand(node.id, e)}
               className={`code-arch-tree-toggle${hasChildren ? '' : ' code-arch-tree-toggle--hidden'}`}
@@ -409,7 +508,6 @@ function ArchitectureTab() {
             </span>
           </div>
 
-          {/* Quick actions shown on hover */}
           <div className="code-arch-tree-actions">
             {node.type !== 'module' && (
               <button
@@ -439,8 +537,7 @@ function ArchitectureTab() {
             </button>
           </div>
         </div>
-        
-        {/* Child nodes container */}
+
         {hasChildren && isExpanded && (
           <div style={{ display: 'flex', flexDirection: 'column' }}>
             {node.children!.map(c => renderTreeNode(c, depth + 1))}
@@ -457,44 +554,26 @@ function ArchitectureTab() {
   };
 
   const directChildren = getDirectChildren(selectedNode);
-
-  // Filters for potential parents to prevent cycle and node self selection
-  const getPotentialParents = (): ArchElement[] => {
-    if (!editingId) return elements.filter(el => el.type !== 'module');
-    
-    // Cycle check: exclude node itself and all of its descendants
-    const descendants = new Set<number>();
-    const findDescendants = (id: number) => {
-      elements.forEach(el => {
-        if (el.parent_id === id) {
-          descendants.add(el.id);
-          findDescendants(el.id);
-        }
-      });
-    };
-    findDescendants(editingId);
-
-    return elements.filter(el => 
-      el.id !== editingId && 
-      !descendants.has(el.id) &&
-      el.type !== 'module'
-    );
-  };
+  const potentialParents = getPotentialParents(formData.type);
+  const artifactItems = (selectedNode?.artifacts || '')
+    .split(';')
+    .map(s => s.trim())
+    .filter(Boolean);
 
   return (
     <div style={{ display: 'flex', gap: '1.5rem', minHeight: '600px', background: 'var(--color-bg-surface)', borderRadius: '12px', border: '1px solid var(--color-border-primary)', padding: '1.25rem' }}>
-      
+
       {/* LEFT: Arch tree panel */}
       <div style={{ width: '300px', borderRight: '1px solid var(--color-border-primary)', paddingRight: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem', flexShrink: 0 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>架构元素数</h3>
+          <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>架构元素树</h3>
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => openAdd(null, 'subsystem')}
+            onClick={() => openAdd(null, 'product')}
             style={{ padding: '0.35rem 0.75rem', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '0.25rem' }}
           >
-            <Plus size={14} /> 新建子系统
+            <Plus size={14} /> 新建产品/系统
           </button>
         </div>
 
@@ -502,7 +581,7 @@ function ArchitectureTab() {
         <div style={{ position: 'relative' }}>
           <input
             type="text"
-            placeholder="搜索架构元素..."
+            placeholder="搜索架构元素或 FD..."
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
             className="code-input code-arch-search-input"
@@ -522,7 +601,7 @@ function ArchitectureTab() {
 
       {/* RIGHT: Detail and Child table panel */}
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '1.5rem', overflow: 'hidden' }}>
-        
+
         {/* Breadcrumb path */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8rem', color: 'var(--color-text-muted)' }}>
           <span style={{ fontWeight: 500 }}>架构根节点</span>
@@ -581,6 +660,12 @@ function ArchitectureTab() {
                   </span>
                 </div>
                 <div>
+                  <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>所属 FD</span>
+                  <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, fontFamily: 'var(--font-family-mono, monospace)' }}>
+                    {selectedNode.fd_code ? selectedNode.fd_code : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
+                  </span>
+                </div>
+                <div>
                   <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>关联代码仓</span>
                   <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
                     <GitBranch size={14} style={{ color: 'var(--color-text-muted)' }} />
@@ -592,10 +677,30 @@ function ArchitectureTab() {
                   </span>
                 </div>
                 <div>
+                  <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>代码构建目录</span>
+                  <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, fontFamily: 'var(--font-family-mono, monospace)' }}>
+                    {selectedNode.build_dir ? selectedNode.build_dir : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
+                  </span>
+                </div>
+                <div>
                   <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>子目录路径</span>
                   <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, fontFamily: 'var(--font-family-mono, monospace)' }}>
                     {selectedNode.subdirectory ? selectedNode.subdirectory : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
                   </span>
+                </div>
+                <div style={{ gridColumn: 'span 2' }}>
+                  <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>构建产物</span>
+                  {artifactItems.length > 0 ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                      {artifactItems.map((item, idx) => (
+                        <span key={`${item}-${idx}`} className="code-arch-identifier-tag">
+                          {item}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span style={{ fontSize: '0.9rem', color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>
+                  )}
                 </div>
                 <div style={{ gridColumn: 'span 2' }}>
                   <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>功能描述</span>
@@ -631,6 +736,7 @@ function ArchitectureTab() {
                         <th>中文名称</th>
                         <th>英文名称</th>
                         <th>类型</th>
+                        <th>所属FD</th>
                         <th>责任人</th>
                         <th>操作</th>
                       </tr>
@@ -638,7 +744,7 @@ function ArchitectureTab() {
                     <tbody>
                       {directChildren.length === 0 ? (
                         <tr>
-                          <td colSpan={6} style={{ textAlign: 'center', padding: '3rem', color: 'var(--color-text-muted)' }}>
+                          <td colSpan={7} style={{ textAlign: 'center', padding: '3rem', color: 'var(--color-text-muted)' }}>
                             该架构下暂无子级元素
                           </td>
                         </tr>
@@ -656,6 +762,7 @@ function ArchitectureTab() {
                             </td>
                             <td>{child.name_en}</td>
                             <td>{getTypeBadge(child.type)}</td>
+                            <td style={{ fontFamily: 'var(--font-family-mono, monospace)' }}>{child.fd_code || '-'}</td>
                             <td>
                               {child.owner ? (
                                 <span>{child.owner.name} <span style={{ color: 'var(--color-text-muted)', fontSize: '0.75rem' }}>({child.owner.employee_id || child.owner.id})</span></span>
@@ -683,12 +790,12 @@ function ArchitectureTab() {
             </div>
             <div style={{ textAlign: 'center' }}>
               <h4 style={{ margin: '0 0 0.5rem 0', color: 'var(--color-text-primary)', fontSize: '1.05rem', fontWeight: 600 }}>请在左侧选择或创建一个架构元素</h4>
-              <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--color-text-muted)', maxWidth: '360px', lineHeight: 1.5 }}>
-                软件架构由子系统、功能组和功能模块构成，您可以通过层级树快速梳理软件体系，并绑定代码仓和责任人。
+              <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--color-text-muted)', maxWidth: '380px', lineHeight: 1.5 }}>
+                软件架构由产品/系统、子系统、功能组和功能模块四级构成，您可以通过层级树快速梳理软件体系，并绑定代码仓、构建元数据与责任人。
               </p>
             </div>
-            <button type="button" className="btn btn-primary" onClick={() => openAdd(null, 'subsystem')} style={{ padding: '0.5rem 1.25rem', fontSize: '0.85rem' }}>
-              新增顶层子系统
+            <button type="button" className="btn btn-primary" onClick={() => openAdd(null, 'product')} style={{ padding: '0.5rem 1.25rem', fontSize: '0.85rem' }}>
+              新增顶层产品/系统
             </button>
           </div>
         )}
@@ -719,7 +826,7 @@ function ArchitectureTab() {
               <input
                 required
                 type="text"
-                placeholder="例如: SEC, AUTH, API (只允许大写字母、数字、连字符、下划线)"
+                placeholder="例如: PRODUCT_A, AUTH, API (只允许大写字母、数字、连字符、下划线)"
                 value={formData.identifier}
                 onChange={e => setFormData({ ...formData, identifier: e.target.value })}
                 className="code-input w-full"
@@ -731,10 +838,11 @@ function ArchitectureTab() {
               <select
                 required
                 value={formData.type}
-                onChange={e => setFormData({ ...formData, type: e.target.value as 'subsystem' | 'group' | 'module' })}
+                onChange={e => handleTypeChange(e.target.value as ArchNodeType)}
                 className="code-select w-full"
-                disabled={formData.parent_id === '' && drawerMode === 'add'} // Root must be subsystem
+                disabled={formData.parent_id === '' && drawerMode === 'add' && formData.type === 'product'}
               >
+                <option value="product">产品/系统 (Product)</option>
                 <option value="subsystem">子系统 (Subsystem)</option>
                 <option value="group">功能组 (Function Group)</option>
                 <option value="module">功能模块 (Function Module)</option>
@@ -768,15 +876,20 @@ function ArchitectureTab() {
             <div>
               <label className="code-arch-field-label">父级架构元素 (Parent Node)</label>
               <select
+                required={formData.type !== 'product'}
                 value={formData.parent_id}
                 onChange={e => setFormData({ ...formData, parent_id: e.target.value ? Number(e.target.value) : '' })}
                 className="code-select w-full"
-                disabled={formData.type === 'subsystem' && drawerMode === 'add'} // Subsystems at root suggestion
+                disabled={formData.type === 'product'}
               >
-                <option value="">-- 无 (设置为顶级节点) --</option>
-                {getPotentialParents().map(parent => (
+                {formData.type === 'product' ? (
+                  <option value="">-- 顶级根节点 --</option>
+                ) : (
+                  <option value="">-- 请选择父级架构元素 --</option>
+                )}
+                {potentialParents.map(parent => (
                   <option key={parent.id} value={parent.id}>
-                    {parent.name_cn} [{parent.identifier}] ({parent.type === 'subsystem' ? '子系统' : '功能组'})
+                    {parent.name_cn} [{parent.identifier}] ({getTypeLabel(parent.type)})
                   </option>
                 ))}
               </select>
@@ -787,6 +900,17 @@ function ArchitectureTab() {
               <MemberSearchSelect
                 value={formData.owner_id}
                 onChange={id => setFormData({ ...formData, owner_id: id || '' })}
+              />
+            </div>
+
+            <div>
+              <label className="code-arch-field-label">所属 FD (FD Code)</label>
+              <input
+                type="text"
+                placeholder="例如: FD0102"
+                value={formData.fd_code}
+                onChange={e => setFormData({ ...formData, fd_code: e.target.value })}
+                className="code-input w-full"
               />
             </div>
 
@@ -807,13 +931,35 @@ function ArchitectureTab() {
             </div>
 
             <div>
+              <label className="code-arch-field-label">代码构建目录 (Build Dir)</label>
+              <input
+                type="text"
+                placeholder="例如: csdrl 或 dir_a;dir_b"
+                value={formData.build_dir}
+                onChange={e => setFormData({ ...formData, build_dir: e.target.value })}
+                className="code-input w-full"
+              />
+            </div>
+
+            <div>
               <label className="code-arch-field-label">子目录路径 (Subdirectory Path)</label>
               <input
                 type="text"
-                placeholder="例如: src/components/security (代码仓内子路径, 选填)"
+                placeholder="例如: src/components/security (留空且构建目录为单路径时自动回填)"
                 value={formData.subdirectory}
                 onChange={e => setFormData({ ...formData, subdirectory: e.target.value })}
                 className="code-input w-full"
+              />
+            </div>
+
+            <div style={{ gridColumn: 'span 2' }}>
+              <label className="code-arch-field-label">构建产物 (Artifacts)</label>
+              <textarea
+                placeholder="例如: libcsct:SCH;app_main:SCH,LCH（多项用分号分隔）"
+                value={formData.artifacts}
+                onChange={e => setFormData({ ...formData, artifacts: e.target.value })}
+                className="code-textarea w-full"
+                style={{ height: '72px', resize: 'vertical', fontFamily: 'var(--font-family-mono, monospace)' }}
               />
             </div>
 
@@ -835,5 +981,3 @@ function ArchitectureTab() {
 }
 
 export default ArchitectureTab;
-
-

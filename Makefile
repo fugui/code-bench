@@ -61,6 +61,8 @@ preview: $(DIST_DIR)
 test:
 	@echo "Running Go tests for $(BINARY)..."
 	go test ./...
+	@echo "Running Python script tests for $(BINARY)..."
+	python3 -m unittest discover -s scripts -p "test_*.py"
 
 # 快捷启动命令
 run: build
