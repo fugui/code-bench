@@ -5,6 +5,7 @@ import (
 	commonAudit "code-common/backend/audit"
 	"code-common/backend/depttree"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -228,6 +229,10 @@ func CreateDepartment(c *gin.Context) {
 			return
 		}
 		parent = &p
+		if parent.CollapseChildren {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "目标上级部门已开启「归并下级」，请先取消归并后再添加子部门"})
+			return
+		}
 		parentVal = p.ID
 		parentIDPtr = &p.ID
 		parentIDPath = p.IDPath
@@ -345,6 +350,10 @@ func UpdateDepartment(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "目标上级部门不存在"})
 			return
 		}
+		if parent.CollapseChildren {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "目标上级部门已开启「归并下级」，请先取消归并后再移入子部门"})
+			return
+		}
 		parentIDPath = parent.IDPath
 		if parentIDPath == "" {
 			parentIDPath = depttree.BuildIDPath("", parent.ID)
@@ -406,11 +415,6 @@ func DeleteDepartment(c *gin.Context) {
 		return
 	}
 
-	if dept.ExtSource == "idata" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "iData 自动同步部门不允许直接删除"})
-		return
-	}
-
 	var childCount int64
 	database.DB.Model(&models.Department{}).Where("parent_id = ?", dept.ID).Count(&childCount)
 	if childCount > 0 {
@@ -438,6 +442,11 @@ func DeleteDepartment(c *gin.Context) {
 		return
 	}
 
+	if err := checkCrossModuleDepartmentReferences(database.DB, dept.ID); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+
 	if err := database.DB.Delete(&dept).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除部门失败"})
 		return
@@ -449,6 +458,276 @@ func DeleteDepartment(c *gin.Context) {
 		dept, nil)
 
 	c.JSON(http.StatusOK, gin.H{"message": "部门已删除"})
+}
+
+func checkCrossModuleDepartmentReferences(db *gorm.DB, deptID uint) error {
+	if db.Migrator().HasTable("managed_repositories") {
+		var managedRepoCount int64
+		if err := db.Table("managed_repositories").Where("department_id = ?", deptID).Count(&managedRepoCount).Error; err != nil {
+			return fmt.Errorf("检查托管代码仓引用失败: %w", err)
+		}
+		if managedRepoCount > 0 {
+			return fmt.Errorf("该部门下仍有 %d 个持续构建托管代码仓，请先转移后再删除部门。", managedRepoCount)
+		}
+	}
+
+	if db.Migrator().HasTable("managed_repo_approvals") {
+		var approvalCount int64
+		if err := db.Table("managed_repo_approvals").Where("department_id = ?", deptID).Count(&approvalCount).Error; err != nil {
+			return fmt.Errorf("检查托管仓审批引用失败: %w", err)
+		}
+		if approvalCount > 0 {
+			return fmt.Errorf("该部门下仍有 %d 条托管仓审批记录，请先处理后再删除部门。", approvalCount)
+		}
+	}
+
+	if db.Migrator().HasTable("schedule_configs") {
+		type scheduleTargetRow struct {
+			ID           uint   `gorm:"column:id"`
+			TargetValues string `gorm:"column:target_values"`
+		}
+		var rows []scheduleTargetRow
+		if err := db.Table("schedule_configs").
+			Select("id, target_values").
+			Where("target_mode = ?", "team").
+			Scan(&rows).Error; err != nil {
+			return fmt.Errorf("检查定时扫描配置引用失败: %w", err)
+		}
+		refCount := 0
+		for _, row := range rows {
+			ids, ok := parseScheduleTargetIDs(row.TargetValues)
+			if !ok {
+				continue
+			}
+			for _, tid := range ids {
+				if tid == deptID {
+					refCount++
+					break
+				}
+			}
+		}
+		if refCount > 0 {
+			return fmt.Errorf("该部门仍被 %d 条定时扫描配置引用，请先调整配置后再删除部门。", refCount)
+		}
+	}
+	return nil
+}
+
+func parseScheduleTargetIDs(raw string) ([]uint, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return nil, false
+	}
+	var numIDs []uint
+	if err := json.Unmarshal([]byte(trimmed), &numIDs); err == nil {
+		return numIDs, true
+	}
+	var strIDs []string
+	if err := json.Unmarshal([]byte(trimmed), &strIDs); err == nil {
+		out := make([]uint, 0, len(strIDs))
+		for _, s := range strIDs {
+			v, convErr := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+			if convErr == nil && v > 0 {
+				out = append(out, uint(v))
+			}
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func rewriteScheduleTargetIDs(raw string, descendantSet map[uint]bool, targetID uint) (string, bool) {
+	ids, ok := parseScheduleTargetIDs(raw)
+	if !ok || len(ids) == 0 || len(descendantSet) == 0 {
+		return raw, false
+	}
+	changed := false
+	seen := make(map[uint]struct{}, len(ids))
+	out := make([]uint, 0, len(ids))
+	for _, id := range ids {
+		mapped := id
+		if descendantSet[id] {
+			mapped = targetID
+			changed = true
+		}
+		if _, exists := seen[mapped]; exists {
+			continue
+		}
+		seen[mapped] = struct{}{}
+		out = append(out, mapped)
+	}
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return raw, false
+	}
+	return string(encoded), true
+}
+
+// CollapseDepartment 开启或关闭部门「归并下级」模式：
+// 开启时将全部后代部门的用户、代码仓及跨模块关联迁移至当前节点并清理后代部门；
+// 关闭后恢复按 iData 链路自动展开子部门的能力。
+func CollapseDepartment(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+		return
+	}
+
+	var req struct {
+		CollapseChildren bool `json:"collapse_children"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	var dept models.Department
+	if err := database.DB.First(&dept, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "部门不存在"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询部门失败"})
+		return
+	}
+
+	oldDept := dept
+	if !req.CollapseChildren {
+		if err := database.DB.Model(&models.Department{}).Where("id = ?", dept.ID).
+			Update("collapse_children", false).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "取消归并失败: " + err.Error()})
+			return
+		}
+		dept.CollapseChildren = false
+		commonAudit.SetAuditContext(c, "department", "uncollapse", models.AuditLevelP1,
+			fmt.Sprintf("取消了部门 [%s] 的下级归并设置", deptDisplayPath(&dept)),
+			"department", fmt.Sprintf("%d", dept.ID), dept.Name,
+			oldDept, dept)
+		c.JSON(http.StatusOK, gin.H{
+			"department":          dept,
+			"merged_departments":  0,
+			"moved_users":         0,
+			"moved_repos":         0,
+		})
+		return
+	}
+
+	subIDs, err := depttree.ResolveSubtreeIDs(database.DB, dept.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "解析下级部门树失败: " + err.Error()})
+		return
+	}
+
+	descendantIDs := make([]uint, 0, len(subIDs))
+	descendantSet := make(map[uint]bool, len(subIDs))
+	for _, sid := range subIDs {
+		if sid != dept.ID {
+			descendantIDs = append(descendantIDs, sid)
+			descendantSet[sid] = true
+		}
+	}
+
+	var movedUsers int64
+	var movedRepos int64
+	targetDeptPath := deptDisplayPath(&dept)
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if len(descendantIDs) > 0 {
+			userRes := tx.Model(&models.User{}).
+				Where("department_id IN ?", descendantIDs).
+				Updates(map[string]interface{}{
+					"department_id": dept.ID,
+					"id_path":       dept.IDPath,
+					"dept_path":     targetDeptPath,
+				})
+			if userRes.Error != nil {
+				return userRes.Error
+			}
+			movedUsers = userRes.RowsAffected
+
+			repoRes := tx.Model(&models.Repository{}).
+				Where("department_id IN ?", descendantIDs).
+				Update("department_id", dept.ID)
+			if repoRes.Error != nil {
+				return repoRes.Error
+			}
+			movedRepos = repoRes.RowsAffected
+
+			if tx.Migrator().HasTable("managed_repositories") {
+				if err := tx.Table("managed_repositories").
+					Where("department_id IN ?", descendantIDs).
+					Update("department_id", dept.ID).Error; err != nil {
+					return err
+				}
+			}
+			if tx.Migrator().HasTable("managed_repo_approvals") {
+				if err := tx.Table("managed_repo_approvals").
+					Where("department_id IN ?", descendantIDs).
+					Update("department_id", dept.ID).Error; err != nil {
+					return err
+				}
+			}
+			if tx.Migrator().HasTable("schedule_configs") {
+				type scheduleTargetRow struct {
+					ID           uint   `gorm:"column:id"`
+					TargetValues string `gorm:"column:target_values"`
+				}
+				var schedules []scheduleTargetRow
+				if err := tx.Table("schedule_configs").
+					Select("id, target_values").
+					Where("target_mode = ?", "team").
+					Scan(&schedules).Error; err != nil {
+					return err
+				}
+				for _, sc := range schedules {
+					nextVals, changed := rewriteScheduleTargetIDs(sc.TargetValues, descendantSet, dept.ID)
+					if changed {
+						if err := tx.Table("schedule_configs").Where("id = ?", sc.ID).
+							Update("target_values", nextVals).Error; err != nil {
+							return err
+						}
+					}
+				}
+			}
+
+			// 先断开子部门自引用 parent_id 再批量删除，避免外键删除顺序冲突
+			if err := tx.Model(&models.Department{}).
+				Where("id IN ?", descendantIDs).
+				Update("parent_id", nil).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("id IN ?", descendantIDs).Delete(&models.Department{}).Error; err != nil {
+				return err
+			}
+		}
+
+		return tx.Model(&models.Department{}).Where("id = ?", dept.ID).
+			Update("collapse_children", true).Error
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "归并下级部门失败: " + err.Error()})
+		return
+	}
+
+	dept.CollapseChildren = true
+	commonAudit.SetAuditContext(c, "department", "collapse", models.AuditLevelP1,
+		fmt.Sprintf("归并了部门 [%s] 的下级部门（清理子部门 %d 个，迁移成员 %d 名，迁移代码仓 %d 个）",
+			targetDeptPath, len(descendantIDs), movedUsers, movedRepos),
+		"department", fmt.Sprintf("%d", dept.ID), dept.Name,
+		oldDept, map[string]interface{}{
+			"department":         dept,
+			"merged_departments": len(descendantIDs),
+			"moved_users":        movedUsers,
+			"moved_repos":        movedRepos,
+		})
+
+	c.JSON(http.StatusOK, gin.H{
+		"department":         dept,
+		"merged_departments": len(descendantIDs),
+		"moved_users":        movedUsers,
+		"moved_repos":        movedRepos,
+	})
 }
 
 func ExportDepartments(c *gin.Context) {

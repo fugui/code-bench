@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Pagination,
   usePagination,
@@ -8,6 +9,8 @@ import {
   DepartmentTreeSelect,
   getDepartmentDisplayPath,
   getShortDepartmentPath,
+  findHideableRootDepartment,
+  stripDepartmentRootPrefix,
   type Department,
 } from '@code/common';
 
@@ -118,7 +121,12 @@ function Repositories() {
 
   const [teams, setTeams] = useState<Department[]>([]);
   const [members, setMembers] = useState<any[]>([]);
-  const [filterTeam, setFilterTeam] = useState<string>('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filterTeam = searchParams.get('department_id') ?? '';
+  const hiddenRootName = useMemo(
+    () => findHideableRootDepartment(teams)?.name || '',
+    [teams]
+  );
   const [filterProductId, setFilterProductId] = useState<string>('');
   const [filterSubsystemId, setFilterSubsystemId] = useState<string>('');
   const [filterOwner, setFilterOwner] = useState<string>('');
@@ -134,7 +142,7 @@ function Repositories() {
   useEffect(() => {
     fetchRepos();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, filterTeam, filterProductId, filterSubsystemId, filterOwner, filterName]);
+  }, [page, pageSize, filterTeam, filterProductId, filterSubsystemId, filterOwner, filterName]);
 
   useEffect(() => {
     repoFetch('/api/departments')
@@ -526,7 +534,18 @@ function Repositories() {
               includeUnassigned
               unassignedLabel="未分配部门"
               placeholder="全部部门"
-              onChange={val => handleFilterChange(setFilterTeam, val === null ? '' : String(val))}
+              onChange={val => {
+                setSearchParams(prev => {
+                  const next = new URLSearchParams(prev);
+                  if (val === null) {
+                    next.delete('department_id');
+                  } else {
+                    next.set('department_id', String(val));
+                  }
+                  next.set('page', '1');
+                  return next;
+                });
+              }}
             />
           </div>
           <select value={filterProductId} onChange={e => handleFilterProductChange(e.target.value)} className="code-select">
@@ -644,10 +663,13 @@ function Repositories() {
                     </td>
                     <td>
                       {(() => {
-                        const fullPath = getDepartmentDisplayPath(repo.department);
-                        if (!fullPath) {
+                        const rawPath = getDepartmentDisplayPath(repo.department);
+                        if (!rawPath) {
                           return <span className="code-badge code-badge--muted">未分配部门</span>;
                         }
+                        const fullPath = hiddenRootName
+                          ? stripDepartmentRootPrefix(rawPath, hiddenRootName)
+                          : rawPath;
                         return (
                           <span title={fullPath}>
                             {getShortDepartmentPath(fullPath, 2)}

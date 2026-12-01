@@ -28,6 +28,7 @@ type OrgSyncResult struct {
 	DepartmentID  *uint  `json:"department_id,omitempty"`
 	LeaderUpdated bool   `json:"leader_updated,omitempty"`
 	LeaderID      *uint  `json:"leader_id,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
 }
 
 // shouldResolveDepartmentLeader 根据 P0-V2 与 Q-4 决议判断是否需要触发部门负责人解析：
@@ -201,9 +202,10 @@ func syncUserDepartmentWithConfig(
 
 	now := time.Now()
 	var leafDept *models.Department
+	var truncated bool
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		var txErr error
-		leafDept, txErr = upsertDepartmentChainTx(tx, chain, now)
+		leafDept, truncated, txErr = upsertDepartmentChainTx(tx, chain, now)
 		return txErr
 	}); err != nil {
 		return nil, fmt.Errorf("upsert department chain: %w", err)
@@ -230,14 +232,19 @@ func syncUserDepartmentWithConfig(
 		return nil, fmt.Errorf("update user %d department: %w", user.ID, err)
 	}
 
-	leaderUpdated, leaderID := resolveAndUpdateDepartmentLeader(ctx, db, client, leafDept, record.OrgManagerNumber, cfg.ShouldResolveLeader())
+	// 若链路在归并节点处被截断，org_manager_number 仍是原始叶子部门主管，禁止回写覆盖上级归并节点负责人
+	var leaderUpdated bool
+	var leaderID *uint
+	if !truncated {
+		leaderUpdated, leaderID = resolveAndUpdateDepartmentLeader(ctx, db, client, leafDept, record.OrgManagerNumber, cfg.ShouldResolveLeader())
+	}
 
 	if deptChanged || pathChanged {
 		oldDisplay := oldDeptPath
 		if oldDisplay == "" {
 			oldDisplay = "未分配"
 		}
-		log.Printf("[OrgAuth] synced department for user %d: %q -> %q (source=iData)", userID, oldDisplay, leafDept.DeptPath)
+		log.Printf("[OrgAuth] synced department for user %d: %q -> %q (source=iData, truncated=%v)", userID, oldDisplay, leafDept.DeptPath, truncated)
 		writeOrgAuthAudit(userID, auditName, fmt.Sprintf("%s -> %s", oldDisplay, leafDept.DeptPath))
 	}
 
@@ -248,21 +255,30 @@ func syncUserDepartmentWithConfig(
 		DepartmentID:  &leafDept.ID,
 		LeaderUpdated: leaderUpdated,
 		LeaderID:      leaderID,
+		Truncated:     truncated,
 	}, nil
 }
 
 // upsertDepartmentChainTx 在单事务内按 L1→最深层并发安全构建或更新部门树并维护 id_path / dept_path。
-func upsertDepartmentChainTx(tx *gorm.DB, chain []IdataDeptNode, now time.Time) (*models.Department, error) {
+// 若命中开启 CollapseChildren 的归并节点，则在该节点处截断停止向下创建子部门，并返回 truncated=true（若仍有后续层级）。
+func upsertDepartmentChainTx(tx *gorm.DB, chain []IdataDeptNode, now time.Time) (*models.Department, bool, error) {
+	nodes := make([]IdataDeptNode, 0, len(chain))
+	for _, node := range chain {
+		if strings.TrimSpace(node.Name) != "" {
+			nodes = append(nodes, node)
+		}
+	}
+	if len(nodes) == 0 {
+		return nil, false, errors.New("empty department chain")
+	}
+
 	var parentID *uint
 	parentIDPath := ""
 	parentDeptPath := ""
 	var leafDept *models.Department
 
-	for _, node := range chain {
+	for idx, node := range nodes {
 		name := strings.TrimSpace(node.Name)
-		if name == "" {
-			continue
-		}
 		code := strings.TrimSpace(node.DeptCode)
 		parentVal := uint(0)
 		if parentID != nil {
@@ -275,14 +291,14 @@ func upsertDepartmentChainTx(tx *gorm.DB, chain []IdataDeptNode, now time.Time) 
 			if err := tx.Where("dept_code = ?", code).First(&dept).Error; err == nil {
 				found = true
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, err
+				return nil, false, err
 			}
 		}
 		if !found {
 			if err := tx.Where("COALESCE(parent_id, 0) = ? AND name = ?", parentVal, name).First(&dept).Error; err == nil {
 				found = true
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, err
+				return nil, false, err
 			}
 		}
 
@@ -300,7 +316,7 @@ func upsertDepartmentChainTx(tx *gorm.DB, chain []IdataDeptNode, now time.Time) 
 			if err := tx.Create(&newDept).Error; err != nil {
 				_ = tx.RollbackTo("sp_idata_dept").Error
 				if !retryLookupDeptTx(tx, code, parentVal, name, &dept) {
-					return nil, fmt.Errorf("create department %q (%s): %w", name, code, err)
+					return nil, false, fmt.Errorf("create department %q (%s): %w", name, code, err)
 				}
 				found = true
 			} else {
@@ -310,7 +326,7 @@ func upsertDepartmentChainTx(tx *gorm.DB, chain []IdataDeptNode, now time.Time) 
 					"id_path":   newIDPath,
 					"dept_path": newDeptPath,
 				}).Error; err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				newDept.IDPath = newIDPath
 				newDept.DeptPath = newDeptPath
@@ -360,13 +376,18 @@ func upsertDepartmentChainTx(tx *gorm.DB, chain []IdataDeptNode, now time.Time) 
 			}
 
 			if err := tx.Model(&models.Department{}).Where("id = ?", dept.ID).Updates(updates).Error; err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if needCascade {
 				if err := cascadeRefreshSubtreePathsTx(tx, &dept, oldIDPath); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 			}
+		}
+
+		if dept.CollapseChildren {
+			deptCopy := dept
+			return &deptCopy, idx < len(nodes)-1, nil
 		}
 
 		idCopy := dept.ID
@@ -378,9 +399,9 @@ func upsertDepartmentChainTx(tx *gorm.DB, chain []IdataDeptNode, now time.Time) 
 	}
 
 	if leafDept == nil {
-		return nil, errors.New("empty department chain")
+		return nil, false, errors.New("empty department chain")
 	}
-	return leafDept, nil
+	return leafDept, false, nil
 }
 
 func retryLookupDeptTx(tx *gorm.DB, code string, parentVal uint, name string, out *models.Department) bool {

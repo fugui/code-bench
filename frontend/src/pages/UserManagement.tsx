@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Pagination,
   usePagination,
@@ -9,6 +10,8 @@ import {
   type Department,
   getDepartmentDisplayPath,
   getShortDepartmentPath,
+  findHideableRootDepartment,
+  stripDepartmentRootPrefix,
   useCurrentUser,
 } from '@code/common';
 
@@ -155,8 +158,18 @@ function UserManagement() {
       });
   };
 
+  const [searchParams, setSearchParams] = useSearchParams();
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterDept, setFilterDept] = useState<number | null>(null);
+  const filterDept = useMemo(() => {
+    const raw = searchParams.get('department_id');
+    if (raw === null || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }, [searchParams]);
+  const hiddenRootName = useMemo(
+    () => findHideableRootDepartment(departments)?.name || '',
+    [departments]
+  );
   const [sortBy, setSortBy] = useState<string>('last_login');
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
 
@@ -424,8 +437,16 @@ function UserManagement() {
             departments={departments}
             value={filterDept}
             onChange={val => {
-              setFilterDept(val);
-              setPage(1);
+              setSearchParams(prev => {
+                const next = new URLSearchParams(prev);
+                if (val === null) {
+                  next.delete('department_id');
+                } else {
+                  next.set('department_id', String(val));
+                }
+                next.set('page', '1');
+                return next;
+              });
             }}
             includeUnassigned
             unassignedLabel="未分配部门"
@@ -434,23 +455,29 @@ function UserManagement() {
           />
         </div>
         <div className="flex-center gap-sm">
-          <button type="button" className="btn btn-primary" onClick={() => setIsUserModalOpen(true)}>+ 分配新系统账号</button>
-          <button type="button" className="btn btn-secondary" onClick={() => fileInputRef.current?.click()}>批量导入</button>
-          <button type="button" className="btn btn-secondary" onClick={() => {
-            fetch('/api/users/export', {
-              headers: { 'Authorization': `Bearer ${localStorage.getItem(AUTH_TOKEN_KEY)}` }
-            })
-              .then(res => res.blob())
-              .then(blob => {
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = 'users.csv';
-                a.click();
-                URL.revokeObjectURL(url);
-              })
-              .catch(() => showToast('导出失败', 'error'));
-          }}>批量导出</button>
+          {isSuperAdmin ? (
+            <>
+              <button type="button" className="btn btn-primary" onClick={() => setIsUserModalOpen(true)}>+ 分配新系统账号</button>
+              <button type="button" className="btn btn-secondary" onClick={() => fileInputRef.current?.click()}>批量导入</button>
+              <button type="button" className="btn btn-secondary" onClick={() => {
+                fetch('/api/users/export', {
+                  headers: { 'Authorization': `Bearer ${localStorage.getItem(AUTH_TOKEN_KEY)}` }
+                })
+                  .then(res => res.blob())
+                  .then(blob => {
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'users.csv';
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  })
+                  .catch(() => showToast('导出失败', 'error'));
+              }}>批量导出</button>
+            </>
+          ) : (
+            <span className="code-badge code-badge--muted">只读视图</span>
+          )}
         </div>
       </div>
 
@@ -468,21 +495,23 @@ function UserManagement() {
                 {renderSortHeader('角色标识', 'roles')}
                 {renderSortHeader('账号状态', 'is_active')}
                 {renderSortHeader('最近登录', 'last_login')}
-                <th style={{ textAlign: 'right' }}>操作</th>
+                {isSuperAdmin && <th style={{ textAlign: 'right' }}>操作</th>}
               </tr>
             </thead>
             <tbody>
               {users.length === 0 ? (
                 <EmptyState
                   inTable
-                  colSpan={10}
+                  colSpan={isSuperAdmin ? 10 : 9}
                   type="permission"
                   title="无法获取人员列表或暂无数据"
-                  description="可能当前登录用户非管理员权限，或系统尚未录入任何账号。"
+                  description={isSuperAdmin ? '可能当前登录用户非管理员权限，或系统尚未录入任何账号。' : '当前筛选条件下暂无人员数据。'}
                   action={
-                    <button type="button" className="btn btn-primary" onClick={() => setIsUserModalOpen(true)}>
-                      分配新账号
-                    </button>
+                    isSuperAdmin ? (
+                      <button type="button" className="btn btn-primary" onClick={() => setIsUserModalOpen(true)}>
+                        分配新账号
+                      </button>
+                    ) : undefined
                   }
                 />
               ) : (
@@ -494,9 +523,12 @@ function UserManagement() {
                     <td>{u.employee_id || <span className="text-muted">-</span>}</td>
                     <td>
                       {(() => {
-                        const fullPath = getDepartmentDisplayPath(u.department, u.dept_path);
-                        if (!fullPath) return <span className="text-muted">未分配部门</span>;
-                        return <span title={fullPath}>{getShortDepartmentPath(fullPath, 2)}</span>;
+                        const rawPath = getDepartmentDisplayPath(u.department, u.dept_path);
+                        if (!rawPath) return <span className="text-muted">未分配部门</span>;
+                        const displayPath = hiddenRootName
+                          ? stripDepartmentRootPrefix(rawPath, hiddenRootName)
+                          : rawPath;
+                        return <span title={displayPath}>{getShortDepartmentPath(displayPath, 2)}</span>;
                       })()}
                     </td>
                     <td>
@@ -551,9 +583,9 @@ function UserManagement() {
                         <div className="text-muted" style={{ fontSize: '0.75rem', marginTop: 2 }}>IP: {u.last_ip}</div>
                       ) : null}
                     </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <div className="flex-center gap-xs" style={{ justifyContent: 'flex-end' }}>
-                        {isSuperAdmin && (
+                    {isSuperAdmin && (
+                      <td style={{ textAlign: 'right' }}>
+                        <div className="flex-center gap-xs" style={{ justifyContent: 'flex-end' }}>
                           <button
                             type="button"
                             title="从 iData 同步组织架构"
@@ -584,40 +616,40 @@ function UserManagement() {
                           >
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" /></svg>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          title="编辑用户"
-                          onClick={() => handleEditUser(u)}
-                          className="btn btn-secondary"
-                          style={{ padding: '4px 6px' }}
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>
-                        </button>
-                        <button
-                          type="button"
-                          title={u.is_active ? '封禁用户' : '解封用户'}
-                          onClick={() => handleUpdateUserStatus(u.id, !u.is_active)}
-                          className={`btn ${u.is_active ? 'btn-secondary' : 'btn-primary'}`}
-                          style={{ padding: '4px 6px' }}
-                        >
-                          {u.is_active ? (
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="4.93" y1="4.93" x2="19.07" y2="19.07" /></svg>
-                          ) : (
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          title="注销用户"
-                          onClick={() => handleDeleteUser(u.id)}
-                          className="btn btn-danger"
-                          style={{ padding: '4px 6px' }}
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /><line x1="10" y1="11" x2="10" y2="17" /><line x1="14" y1="11" x2="14" y2="17" /></svg>
-                        </button>
-                      </div>
-                    </td>
+                          <button
+                            type="button"
+                            title="编辑用户"
+                            onClick={() => handleEditUser(u)}
+                            className="btn btn-secondary"
+                            style={{ padding: '4px 6px' }}
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>
+                          </button>
+                          <button
+                            type="button"
+                            title={u.is_active ? '封禁用户' : '解封用户'}
+                            onClick={() => handleUpdateUserStatus(u.id, !u.is_active)}
+                            className={`btn ${u.is_active ? 'btn-secondary' : 'btn-primary'}`}
+                            style={{ padding: '4px 6px' }}
+                          >
+                            {u.is_active ? (
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="4.93" y1="4.93" x2="19.07" y2="19.07" /></svg>
+                            ) : (
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            title="注销用户"
+                            onClick={() => handleDeleteUser(u.id)}
+                            className="btn btn-danger"
+                            style={{ padding: '4px 6px' }}
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /><line x1="10" y1="11" x2="10" y2="17" /><line x1="14" y1="11" x2="14" y2="17" /></svg>
+                          </button>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}

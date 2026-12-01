@@ -137,6 +137,7 @@ func main() {
 				apiProtected.GET("/departments", handlers.GetDepartments)
 				apiProtected.POST("/departments", handlers.CreateDepartment)
 				apiProtected.PATCH("/departments/:id", handlers.UpdateDepartment)
+				apiProtected.POST("/departments/:id/collapse", commonAuth.RequireAdmin("bench_admin"), handlers.CollapseDepartment)
 				apiProtected.DELETE("/departments/:id", handlers.DeleteDepartment)
 				apiProtected.POST("/departments/import", handlers.ImportDepartments)
 				apiProtected.GET("/departments/export", handlers.ExportDepartments)

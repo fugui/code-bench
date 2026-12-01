@@ -214,3 +214,105 @@ func TestOrgSync_MultiLevelTreeAndLeaderAndCascade_IsolatedPG(t *testing.T) {
 		t.Fatalf("P0-V2 violated: expected leader_id preserved as %d when org_manager_number is empty, got %v", mgr.ID, leafAfter.LeaderID)
 	}
 }
+
+func TestOrgSync_CollapseChildrenTruncatesAndPreservesLeader_IsolatedPG(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"status": 200, "message": "ok",
+			"data": {"result": [{
+				"uuid": "emp-collapse-uuid",
+				"employee_number": "00030001",
+				"full_name": "职能员工",
+				"person_mail": "fn@example.com",
+				"system_person_type": "EMP",
+				"system_person_type2": "Employee",
+				"org_manager_number": "00009999",
+				"l1_dept_code": "C_L1", "l1_name": "新凯来",
+				"l2_dept_code": "C_L2", "l2_name": "职能支持部",
+				"l3_dept_code": "C_L3", "l3_name": "行政科",
+				"l4_dept_code": "C_L4", "l4_name": "前台组"
+			}]}
+		}`))
+	}))
+	defer srv.Close()
+
+	l2Mgr := models.User{Email: "l2mgr@example.com", Name: "L2总监", EmployeeID: "00008888", IsActive: true}
+	l4Mgr := models.User{Email: "l4mgr@example.com", Name: "L4组长", EmployeeID: "00009999", IsActive: true}
+	_ = db.Create(&l2Mgr).Error
+	_ = db.Create(&l4Mgr).Error
+
+	empUUID := "emp-collapse-uuid"
+	emp := models.User{Email: "fn@example.com", Name: "职能员工", UniqueID: &empUUID, EmployeeID: "00030001", IsActive: true}
+	_ = db.Create(&emp).Error
+
+	l1 := models.Department{Name: "新凯来", DeptCode: "C_L1", Level: 1, ExtSource: "idata", DeptPath: "新凯来"}
+	_ = db.Create(&l1).Error
+	_ = db.Model(&l1).Update("id_path", "/1/").Error
+	l2 := models.Department{
+		Name:             "职能支持部",
+		DeptCode:         "C_L2",
+		ParentID:         &l1.ID,
+		Level:            2,
+		ExtSource:        "idata",
+		CollapseChildren: true,
+		LeaderID:         &l2Mgr.ID,
+		ManagerEmpNo:     "00008888",
+		DeptPath:         "新凯来/职能支持部",
+	}
+	_ = db.Create(&l2).Error
+	_ = db.Model(&l2).Update("id_path", "/1/2/").Error
+
+	cfg := models.OrgAuthConfig{
+		Enabled:           true,
+		BaseURL:           srv.URL,
+		AppKey:            "k",
+		UIDSource:         "unique_id",
+		FormalTypeValues:  []string{"EMP"},
+		FormalType2Values: []string{"Employee"},
+	}
+
+	// 1. L2 开启归并下级：同步应截断在 L2，不创建 L3/L4，且不覆盖 L2 原负责人
+	res, err := syncUserDepartmentWithConfig(db, cfg, emp.ID, emp.EmployeeID, empUUID, emp.Email, true)
+	if err != nil {
+		t.Fatalf("sync with collapse failed: %v", err)
+	}
+	if !res.Synced || !res.Truncated || res.DepartmentID == nil || *res.DepartmentID != l2.ID {
+		t.Fatalf("expected truncated sync at L2 (%d), got %+v", l2.ID, res)
+	}
+
+	var childCount int64
+	db.Model(&models.Department{}).Where("dept_code IN ?", []string{"C_L3", "C_L4"}).Count(&childCount)
+	if childCount != 0 {
+		t.Fatalf("expected L3/L4 not created when L2 collapsed, got %d", childCount)
+	}
+
+	var reloadedL2 models.Department
+	_ = db.First(&reloadedL2, l2.ID).Error
+	if reloadedL2.LeaderID == nil || *reloadedL2.LeaderID != l2Mgr.ID {
+		t.Fatalf("expected L2 leader %d preserved when truncated, got %v", l2Mgr.ID, reloadedL2.LeaderID)
+	}
+
+	var reloadedEmp models.User
+	_ = db.First(&reloadedEmp, emp.ID).Error
+	if reloadedEmp.DepartmentID == nil || *reloadedEmp.DepartmentID != l2.ID || reloadedEmp.DeptPath != "新凯来/职能支持部" {
+		t.Fatalf("expected emp attached to L2, got %+v", reloadedEmp)
+	}
+
+	// 2. 取消归并后再次同步，应自动恢复 L3/L4 并更新 L4 负责人
+	_ = db.Model(&models.Department{}).Where("id = ?", l2.ID).Update("collapse_children", false).Error
+	res2, err := syncUserDepartmentWithConfig(db, cfg, emp.ID, emp.EmployeeID, empUUID, emp.Email, true)
+	if err != nil {
+		t.Fatalf("sync after uncollapse failed: %v", err)
+	}
+	if !res2.Synced || res2.Truncated || res2.NewDeptPath != "新凯来/职能支持部/行政科/前台组" {
+		t.Fatalf("expected full L4 path after uncollapse, got %+v", res2)
+	}
+	if !res2.LeaderUpdated || res2.LeaderID == nil || *res2.LeaderID != l4Mgr.ID {
+		t.Fatalf("expected L4 leader %d resolved after uncollapse, got %+v", l4Mgr.ID, res2)
+	}
+}

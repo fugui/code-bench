@@ -49,3 +49,121 @@
   display: flex;
   flex-direction: column;
 }
+
+.code-dept-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.code-dept-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.code-dept-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 220px;
+}
+
+.code-dept-toggle-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 4px;
+  background: var(--color-bg-surface);
+  color: var(--color-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 0.6875rem;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: var(--transition-fast);
+}
+
+.code-dept-toggle-btn:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+  background: var(--color-bg-hover);
+}
+
+.code-dept-toggle-spacer {
+  width: 20px;
+  height: 20px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.code-dept-branch-mark {
+  color: var(--color-text-muted);
+  flex-shrink: 0;
+}
+
+.code-dept-name-text {
+  font-weight: 400;
+  color: var(--color-text-primary);
+}
+
+.code-dept-name-text--root {
+  font-weight: 600;
+}
+
+.code-dept-count-link {
+  color: var(--color-primary);
+  font-weight: 500;
+  text-decoration: none;
+  transition: var(--transition-fast);
+}
+
+.code-dept-count-link:hover {
+  text-decoration: underline;
+}
+
+.code-dept-count-zero {
+  color: var(--color-text-muted);
+}
+
+.code-dept-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.code-dept-action-btn {
+  padding: 0.35rem 0.7rem;
+  font-size: 0.8125rem;
+}
+
+.code-dept-collapse-hint {
+  font-size: 0.8125rem;
+  color: var(--color-text-secondary);
+  padding: 0.625rem 0.75rem;
+  border-radius: 6px;
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border-primary);
+  line-height: 1.5;
+}
+
+.code-dept-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.code-dept-checkbox-row input {
+  margin-top: 0.2rem;
+}

@@ -243,8 +243,8 @@ func TestDepartmentTreeCRUDAndAmbiguity_IsolatedPG(t *testing.T) {
 		t.Fatalf("expected 200 for full dept_path, got %d: %s", wExact.Code, wExact.Body.String())
 	}
 
-	// 4. iData 同步节点禁止改名和删除
-	idataDept := models.Department{Name: "iData部门", DeptCode: "ID01", ExtSource: "idata"}
+	// 4. iData 同步节点禁止改名，但空叶子 iData 节点允许删除；非空 iData 节点删除返回 409
+	idataDept := models.Department{Name: "iData部门", DeptCode: "ID01", ExtSource: "idata", IDPath: "/99/", DeptPath: "iData部门"}
 	_ = db.Create(&idataDept).Error
 	wRenameIdata := httptest.NewRecorder()
 	reqRename, _ := http.NewRequest(http.MethodPatch, "/api/departments/"+jsonNumID(idataDept.ID), bytes.NewBufferString(`{"name":"新名字"}`))
@@ -253,11 +253,173 @@ func TestDepartmentTreeCRUDAndAmbiguity_IsolatedPG(t *testing.T) {
 	if wRenameIdata.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when renaming idata dept, got %d", wRenameIdata.Code)
 	}
+
+	// 绑定用户时不允许删除（409）
+	idataUser := models.User{Email: "idata-user@example.com", Name: "同步成员", DepartmentID: &idataDept.ID, IsActive: true}
+	_ = db.Create(&idataUser).Error
+	wDelBusyIdata := httptest.NewRecorder()
+	reqDelBusyIdata, _ := http.NewRequest(http.MethodDelete, "/api/departments/"+jsonNumID(idataDept.ID), nil)
+	r.ServeHTTP(wDelBusyIdata, reqDelBusyIdata)
+	if wDelBusyIdata.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when deleting non-empty idata dept, got %d: %s", wDelBusyIdata.Code, wDelBusyIdata.Body.String())
+	}
+
+	// 清空人员后，空 iData 叶子节点允许删除（200）
+	_ = db.Delete(&idataUser).Error
 	wDelIdata := httptest.NewRecorder()
 	reqDelIdata, _ := http.NewRequest(http.MethodDelete, "/api/departments/"+jsonNumID(idataDept.ID), nil)
 	r.ServeHTTP(wDelIdata, reqDelIdata)
-	if wDelIdata.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 when deleting idata dept, got %d", wDelIdata.Code)
+	if wDelIdata.Code != http.StatusOK {
+		t.Fatalf("expected 200 when deleting empty idata dept, got %d: %s", wDelIdata.Code, wDelIdata.Body.String())
+	}
+}
+
+func TestParseAndRewriteScheduleTargetIDs(t *testing.T) {
+	ids, ok := parseScheduleTargetIDs(`[10, 20, 30]`)
+	if !ok || len(ids) != 3 || ids[0] != 10 || ids[2] != 30 {
+		t.Fatalf("unexpected parsed numeric ids: %v ok=%v", ids, ok)
+	}
+
+	strIDs, okStr := parseScheduleTargetIDs(`["11", "22"]`)
+	if !okStr || len(strIDs) != 2 || strIDs[0] != 11 || strIDs[1] != 22 {
+		t.Fatalf("unexpected parsed string ids: %v ok=%v", strIDs, okStr)
+	}
+
+	if _, okEmpty := parseScheduleTargetIDs(`  `); okEmpty {
+		t.Fatalf("expected false for empty input")
+	}
+
+	desc := map[uint]bool{12: true, 13: true}
+	rewritten, changed := rewriteScheduleTargetIDs(`[12, 13, 20, 10]`, desc, 10)
+	if !changed {
+		t.Fatalf("expected rewritten changed=true")
+	}
+	if rewritten != `[10,20]` {
+		t.Fatalf("expected deduplicated [10,20], got %s", rewritten)
+	}
+
+	unchanged, changedNone := rewriteScheduleTargetIDs(`[20, 30]`, desc, 10)
+	if changedNone || unchanged != `[20, 30]` {
+		t.Fatalf("expected unchanged output, got %s changed=%v", unchanged, changedNone)
+	}
+}
+
+func TestCollapseDepartment_AndUncollapse_IsolatedPG(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/api/departments", CreateDepartment)
+	r.PATCH("/api/departments/:id", UpdateDepartment)
+	r.POST("/api/departments/:id/collapse", CollapseDepartment)
+
+	l1 := models.Department{Name: "新凯来", Level: 1, DeptCode: "L1", ExtSource: "idata"}
+	_ = db.Create(&l1).Error
+	_ = db.Model(&l1).Updates(map[string]interface{}{"id_path": "/" + jsonNumID(l1.ID) + "/", "dept_path": "新凯来"}).Error
+	_ = db.First(&l1, l1.ID).Error
+
+	l2 := models.Department{Name: "职能支持部", ParentID: &l1.ID, Level: 2, DeptCode: "L2", ExtSource: "idata"}
+	_ = db.Create(&l2).Error
+	l2IDPath := l1.IDPath + jsonNumID(l2.ID) + "/"
+	_ = db.Model(&l2).Updates(map[string]interface{}{"id_path": l2IDPath, "dept_path": "新凯来/职能支持部"}).Error
+	_ = db.First(&l2, l2.ID).Error
+
+	l3 := models.Department{Name: "综合组", ParentID: &l2.ID, Level: 3, DeptCode: "L3", ExtSource: "idata"}
+	_ = db.Create(&l3).Error
+	l3IDPath := l2IDPath + jsonNumID(l3.ID) + "/"
+	_ = db.Model(&l3).Updates(map[string]interface{}{"id_path": l3IDPath, "dept_path": "新凯来/职能支持部/综合组"}).Error
+
+	l4 := models.Department{Name: "行政小组", ParentID: &l3.ID, Level: 4, DeptCode: "L4", ExtSource: "idata"}
+	_ = db.Create(&l4).Error
+	l4IDPath := l3IDPath + jsonNumID(l4.ID) + "/"
+	_ = db.Model(&l4).Updates(map[string]interface{}{"id_path": l4IDPath, "dept_path": "新凯来/职能支持部/综合组/行政小组"}).Error
+
+	u1 := models.User{Email: "u1@example.com", Name: "成员1", DepartmentID: &l3.ID, IDPath: l3IDPath, DeptPath: "新凯来/职能支持部/综合组", IsActive: true}
+	u2 := models.User{Email: "u2@example.com", Name: "成员2", DepartmentID: &l4.ID, IDPath: l4IDPath, DeptPath: "新凯来/职能支持部/综合组/行政小组", IsActive: true}
+	_ = db.Create(&u1).Error
+	_ = db.Create(&u2).Error
+
+	repo1 := models.Repository{Name: "repo-l4", URL: "git@example.com:a/repo-l4.git", DepartmentID: &l4.ID}
+	_ = db.Create(&repo1).Error
+
+	// 1. 开启归并下级
+	wCollapse := httptest.NewRecorder()
+	reqCollapse, _ := http.NewRequest(http.MethodPost, "/api/departments/"+jsonNumID(l2.ID)+"/collapse", bytes.NewBufferString(`{"collapse_children":true}`))
+	reqCollapse.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wCollapse, reqCollapse)
+	if wCollapse.Code != http.StatusOK {
+		t.Fatalf("collapse failed: %d %s", wCollapse.Code, wCollapse.Body.String())
+	}
+
+	var collapseResp struct {
+		Department        models.Department `json:"department"`
+		MergedDepartments int               `json:"merged_departments"`
+		MovedUsers        int64             `json:"moved_users"`
+		MovedRepos        int64             `json:"moved_repos"`
+	}
+	if err := json.Unmarshal(wCollapse.Body.Bytes(), &collapseResp); err != nil {
+		t.Fatalf("decode collapse resp: %v", err)
+	}
+	if !collapseResp.Department.CollapseChildren || collapseResp.MergedDepartments != 2 || collapseResp.MovedUsers != 2 || collapseResp.MovedRepos != 1 {
+		t.Fatalf("unexpected collapse summary: %+v", collapseResp)
+	}
+
+	// L3/L4 应已清理
+	var remainDesc int64
+	db.Model(&models.Department{}).Where("id IN ?", []uint{l3.ID, l4.ID}).Count(&remainDesc)
+	if remainDesc != 0 {
+		t.Fatalf("expected descendant departments deleted, remaining=%d", remainDesc)
+	}
+
+	// 用户与代码仓均归属至 L2
+	var reloadedU2 models.User
+	_ = db.First(&reloadedU2, u2.ID).Error
+	if reloadedU2.DepartmentID == nil || *reloadedU2.DepartmentID != l2.ID || reloadedU2.DeptPath != "新凯来/职能支持部" || reloadedU2.IDPath != l2.IDPath {
+		t.Fatalf("expected u2 moved to L2, got %+v", reloadedU2)
+	}
+	var reloadedRepo models.Repository
+	_ = db.First(&reloadedRepo, repo1.ID).Error
+	if reloadedRepo.DepartmentID == nil || *reloadedRepo.DepartmentID != l2.ID {
+		t.Fatalf("expected repo moved to L2, got %+v", reloadedRepo)
+	}
+
+	// 2. 已归并节点不允许再添加或移入子部门
+	wBlockedCreate := httptest.NewRecorder()
+	reqBlockedCreate, _ := http.NewRequest(http.MethodPost, "/api/departments", bytes.NewBufferString(`{"name":"新子部门","parent_id":`+jsonNumID(l2.ID)+`}`))
+	reqBlockedCreate.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wBlockedCreate, reqBlockedCreate)
+	if wBlockedCreate.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 creating child under collapsed dept, got %d: %s", wBlockedCreate.Code, wBlockedCreate.Body.String())
+	}
+
+	otherLocal := models.Department{Name: "其他手工部门"}
+	_ = db.Create(&otherLocal).Error
+	wBlockedMove := httptest.NewRecorder()
+	reqBlockedMove, _ := http.NewRequest(http.MethodPatch, "/api/departments/"+jsonNumID(otherLocal.ID), bytes.NewBufferString(`{"parent_id":`+jsonNumID(l2.ID)+`}`))
+	reqBlockedMove.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wBlockedMove, reqBlockedMove)
+	if wBlockedMove.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 moving child under collapsed dept, got %d: %s", wBlockedMove.Code, wBlockedMove.Body.String())
+	}
+
+	// 3. 取消归并后允许恢复挂载子部门
+	wUncollapse := httptest.NewRecorder()
+	reqUncollapse, _ := http.NewRequest(http.MethodPost, "/api/departments/"+jsonNumID(l2.ID)+"/collapse", bytes.NewBufferString(`{"collapse_children":false}`))
+	reqUncollapse.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wUncollapse, reqUncollapse)
+	if wUncollapse.Code != http.StatusOK {
+		t.Fatalf("uncollapse failed: %d %s", wUncollapse.Code, wUncollapse.Body.String())
+	}
+
+	wAllowedCreate := httptest.NewRecorder()
+	reqAllowedCreate, _ := http.NewRequest(http.MethodPost, "/api/departments", bytes.NewBufferString(`{"name":"恢复子部门","parent_id":`+jsonNumID(l2.ID)+`}`))
+	reqAllowedCreate.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wAllowedCreate, reqAllowedCreate)
+	if wAllowedCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 after uncollapse, got %d: %s", wAllowedCreate.Code, wAllowedCreate.Body.String())
 	}
 }
 

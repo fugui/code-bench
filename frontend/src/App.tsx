@@ -1062,13 +1062,13 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
                 系统管理
               </div>
               {canManageTeams && (
-                <NavLink to="/admin/teams" icon={Users} label="团队与代码仓" activePattern={/^\/admin\/teams/} onClick={collapseAll} />
+                <>
+                  <NavLink to="/admin/teams" icon={Users} label="团队与代码仓" activePattern={/^\/admin\/teams/} onClick={collapseAll} />
+                  <NavLink to="/admin/users" icon={UserCheck} label="用户管理" activePattern={/^\/admin\/users/} onClick={collapseAll} />
+                </>
               )}
               {isSuperAdmin && (
-                <>
-                  <NavLink to="/admin/users" icon={UserCheck} label="用户管理" activePattern={/^\/admin\/users/} onClick={collapseAll} />
-                  <NavLink to="/admin/audit" icon={ScrollText} label="操作审计" activePattern={/^\/admin\/audit/} onClick={collapseAll} />
-                </>
+                <NavLink to="/admin/audit" icon={ScrollText} label="操作审计" activePattern={/^\/admin\/audit/} onClick={collapseAll} />
               )}
             </div>
           )}
