@@ -26,6 +26,39 @@ type DocsConfig struct {
 	UploadsPath string `yaml:"uploads_path"`
 }
 
+// OrgAuthConfig iData (APIG 网关) 组织人事接口配置，
+// 用于 SSO 登录时按 uid 反查 HR 部门并自动同步到本地 departments 表。
+type OrgAuthConfig struct {
+	Enabled           bool          `yaml:"enabled"`             // 是否启用 iData 部门自动同步
+	SyncOnLogin       *bool         `yaml:"sync_on_login"`       // 登录时是否触发同步（默认 nil 等效 true）
+	BaseURL           string        `yaml:"base_url"`            // APIG 网关基地址，如 https://apig.hieds.net/api/
+	PersonInfoPath    string        `yaml:"person_info_path"`    // 人员信息接口路径，含 {projectId} 占位符
+	ProjectID         string        `yaml:"project_id"`          // APIG 项目 ID (X-HW-ID)
+	TenantID          string        `yaml:"tenant_id"`           // 租户 ID (tenant_id)
+	AppID             string        `yaml:"app_id"`              // 应用 ID（预留，当前接口未使用）
+	AppKey            string        `yaml:"app_key"`             // 接口授权 Key (X-HW-APPKEY)，敏感信息建议用 app_key_env 注入
+	AppKeyEnv         string        `yaml:"app_key_env"`         // 存放 AppKey 的环境变量名，非空时优先于 app_key
+	Lang              string        `yaml:"lang"`                // 语言，如 zh_CN
+	UIDSource         string        `yaml:"uid_source"`          // iData 查询标识取自哪个本地字段: unique_id | employee_id | email
+	SystemPersonType  string        `yaml:"system_person_type"`  // 请求过滤参数，如 "1"
+	FormalTypeValues  []string      `yaml:"formal_type_values"`  // 响应 system_person_type 白名单（为空时不限制）
+	FormalType2Values []string      `yaml:"formal_type2_values"` // 响应 system_person_type2 白名单（为空时不限制）
+	PageSize          int           `yaml:"page_size"`
+	CurPage           int           `yaml:"cur_page"`
+	ConnectTimeout    time.Duration `yaml:"connect_timeout"` // 建立连接超时，默认 5s
+	ReadTimeout       time.Duration `yaml:"read_timeout"`    // 响应读取超时，默认 30s
+}
+
+// ResolveAppKey 返回实际生效的 AppKey：优先取环境变量，其次取配置明文。
+func (o OrgAuthConfig) ResolveAppKey() string {
+	if o.AppKeyEnv != "" {
+		if v := os.Getenv(o.AppKeyEnv); v != "" {
+			return v
+		}
+	}
+	return o.AppKey
+}
+
 type GatewayItem struct {
 	URL            string `yaml:"url" json:"url"`
 	Title          string `yaml:"title" json:"title"`
@@ -75,9 +108,10 @@ type Config struct {
 		ExternalURL       string        `yaml:"external_url"`
 	} `yaml:"server"`
 	Auth struct {
-		JWTSecret            string       `yaml:"jwt_secret"`
-		PasswordLoginEnabled bool         `yaml:"password_login_enabled"`
-		OAuth2               OAuth2Config `yaml:"oauth2"`
+		JWTSecret            string        `yaml:"jwt_secret"`
+		PasswordLoginEnabled bool          `yaml:"password_login_enabled"`
+		OAuth2               OAuth2Config  `yaml:"oauth2"`
+		OrgAuth              OrgAuthConfig `yaml:"org_auth"`
 	} `yaml:"auth"`
 	Database DatabaseConfig         `yaml:"database"`
 	Sync     SyncConfig             `yaml:"sync"`
@@ -127,6 +161,34 @@ func applyDefaults() {
 	AppConfig.Server.MaxHeaderBytes = serverCfg.MaxHeaderBytes
 
 	configutil.EnsureJWTSecret(&AppConfig.Auth.JWTSecret, "Bench-Auth")
+
+	if AppConfig.Auth.OrgAuth.Enabled {
+		orgCfg := &AppConfig.Auth.OrgAuth
+		if strings.TrimSpace(orgCfg.PersonInfoPath) == "" {
+			orgCfg.PersonInfoPath = "/idata/hr/v2/projects/{projectId}/getBatchPersonInfo"
+		}
+		if strings.TrimSpace(orgCfg.Lang) == "" {
+			orgCfg.Lang = "zh_CN"
+		}
+		if strings.TrimSpace(orgCfg.UIDSource) == "" {
+			orgCfg.UIDSource = "unique_id"
+		}
+		if orgCfg.SystemPersonType == "" {
+			orgCfg.SystemPersonType = "1"
+		}
+		if orgCfg.PageSize <= 0 {
+			orgCfg.PageSize = 20
+		}
+		if orgCfg.CurPage <= 0 {
+			orgCfg.CurPage = 1
+		}
+		if orgCfg.ConnectTimeout <= 0 {
+			orgCfg.ConnectTimeout = 5 * time.Second
+		}
+		if orgCfg.ReadTimeout <= 0 {
+			orgCfg.ReadTimeout = 30 * time.Second
+		}
+	}
 
 	if !AppConfig.Auth.OAuth2.Enabled && !AppConfig.Auth.PasswordLoginEnabled {
 		AppConfig.Auth.PasswordLoginEnabled = true

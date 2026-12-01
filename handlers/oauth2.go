@@ -270,6 +270,17 @@ func OAuth2Callback(c *gin.Context) {
 		return
 	}
 
+	// SSO 登录成功后异步同步 iData 部门信息（不阻塞登录，失败仅记录日志与审计）
+	userID := user.ID
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[OrgAuth] department sync panic recovered: %v", r)
+			}
+		}()
+		syncDepartmentFromOrgAuth(userID, employeeID, uniqueID, email)
+	}()
+
 	now := time.Now()
 	clientIP := c.ClientIP()
 	database.DB.Model(&user).Updates(map[string]interface{}{

@@ -2,6 +2,7 @@ package models
 
 import (
 	"testing"
+	"time"
 )
 
 func TestGateModuleSuperAdminOnly(t *testing.T) {
@@ -161,5 +162,58 @@ func TestModuleDefaultPinned(t *testing.T) {
 	overrideShieldMeta := buildModuleMeta("shield", overrideShieldItem)
 	if overrideShieldMeta.DefaultPinned {
 		t.Errorf("expected shield with DefaultPinned:false to have DefaultPinned false")
+	}
+}
+
+func TestOrgAuthConfig_ResolveAppKeyAndDefaults(t *testing.T) {
+	// 1. ResolveAppKey 优先读取环境变量，未设置时回退到 app_key 明文
+	t.Setenv("TEST_ORG_AUTH_APP_KEY", "secret-from-env")
+	cfg := OrgAuthConfig{
+		AppKey:    "secret-inline",
+		AppKeyEnv: "TEST_ORG_AUTH_APP_KEY",
+	}
+	if got := cfg.ResolveAppKey(); got != "secret-from-env" {
+		t.Fatalf("expected app key from env, got %q", got)
+	}
+
+	cfgMissingEnv := OrgAuthConfig{
+		AppKey:    "secret-inline",
+		AppKeyEnv: "TEST_ORG_AUTH_APP_KEY_MISSING",
+	}
+	if got := cfgMissingEnv.ResolveAppKey(); got != "secret-inline" {
+		t.Fatalf("expected fallback inline app key, got %q", got)
+	}
+
+	// 2. applyDefaults 填充 OrgAuth 默认值
+	origAuth := AppConfig.Auth
+	origGateways := AppConfig.Gateways
+	defer func() {
+		AppConfig.Auth = origAuth
+		AppConfig.Gateways = origGateways
+	}()
+
+	AppConfig.Auth.OrgAuth = OrgAuthConfig{
+		Enabled: true,
+	}
+	applyDefaults()
+
+	orgCfg := AppConfig.Auth.OrgAuth
+	if orgCfg.PersonInfoPath != "/idata/hr/v2/projects/{projectId}/getBatchPersonInfo" {
+		t.Errorf("unexpected default PersonInfoPath: %q", orgCfg.PersonInfoPath)
+	}
+	if orgCfg.Lang != "zh_CN" {
+		t.Errorf("unexpected default Lang: %q", orgCfg.Lang)
+	}
+	if orgCfg.UIDSource != "unique_id" {
+		t.Errorf("unexpected default UIDSource: %q", orgCfg.UIDSource)
+	}
+	if orgCfg.SystemPersonType != "1" {
+		t.Errorf("unexpected default SystemPersonType: %q", orgCfg.SystemPersonType)
+	}
+	if orgCfg.PageSize != 20 || orgCfg.CurPage != 1 {
+		t.Errorf("unexpected pagination defaults: pageSize=%d curPage=%d", orgCfg.PageSize, orgCfg.CurPage)
+	}
+	if orgCfg.ConnectTimeout != 5*time.Second || orgCfg.ReadTimeout != 30*time.Second {
+		t.Errorf("unexpected timeout defaults: connect=%v read=%v", orgCfg.ConnectTimeout, orgCfg.ReadTimeout)
 	}
 }
