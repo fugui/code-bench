@@ -561,10 +561,10 @@ function ArchitectureTab() {
     .filter(Boolean);
 
   return (
-    <div style={{ display: 'flex', gap: '1.5rem', minHeight: '600px', background: 'var(--color-bg-surface)', borderRadius: '12px', border: '1px solid var(--color-border-primary)', padding: '1.25rem' }}>
+    <div className="code-arch-workspace">
 
       {/* LEFT: Arch tree panel */}
-      <div style={{ width: '300px', borderRight: '1px solid var(--color-border-primary)', paddingRight: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem', flexShrink: 0 }}>
+      <div className="code-arch-tree-pane">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>架构元素树</h3>
           <button
@@ -590,7 +590,7 @@ function ArchitectureTab() {
         </div>
 
         {/* Tree Render area */}
-        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.2rem', maxHeight: '550px' }}>
+        <div className="code-arch-tree-list">
           {treeData.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>暂无架构数据</div>
           ) : (
@@ -600,10 +600,10 @@ function ArchitectureTab() {
       </div>
 
       {/* RIGHT: Detail and Child table panel */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '1.5rem', overflow: 'hidden' }}>
+      <div className="code-arch-detail-pane">
 
         {/* Breadcrumb path */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8rem', color: 'var(--color-text-muted)' }}>
+        <div className="code-arch-breadcrumb">
           <span style={{ fontWeight: 500 }}>架构根节点</span>
           {breadcrumbs.map(crumb => (
             <React.Fragment key={crumb.id}>
@@ -621,7 +621,7 @@ function ArchitectureTab() {
         {selectedNode ? (
           <>
             {/* Card: Details view */}
-            <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem', background: 'var(--color-bg-app)' }}>
+            <div className="code-arch-detail-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--color-border-primary)', paddingBottom: '0.75rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                   <span style={{ fontSize: '1.2rem', fontWeight: 700, color: 'var(--color-text-primary)' }}>
@@ -713,8 +713,8 @@ function ArchitectureTab() {
 
             {/* Children elements Table */}
             {selectedNode.type !== 'module' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', flex: 1, overflow: 'hidden' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="code-arch-children-section">
+                <div className="code-arch-children-header">
                   <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>
                     下级架构元素 ({directChildren.length})
                   </h4>
@@ -728,7 +728,7 @@ function ArchitectureTab() {
                   </button>
                 </div>
 
-                <div className="card" style={{ padding: 0, overflowY: 'auto', flex: 1 }}>
+                <div className="code-arch-children-table-wrap">
                   <table className="table">
                     <thead>
                       <tr>

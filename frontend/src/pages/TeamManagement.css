@@ -1,0 +1,51 @@
+/* 团队与代码仓管理页布局样式（统一采用 @code/common 双模主题 Token） */
+
+.code-team-page {
+  padding: 1.5rem 2rem;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.code-team-page--full-height {
+  height: 100%;
+  min-height: 680px;
+}
+
+.code-team-tabs {
+  display: flex;
+  gap: 2rem;
+  border-bottom: 1px solid var(--color-border-primary);
+  margin-bottom: 1.25rem;
+  flex-shrink: 0;
+}
+
+.code-team-tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 0.75rem 0;
+  margin-bottom: -1px;
+  font-weight: 600;
+  font-size: 1rem;
+  cursor: pointer;
+  color: var(--color-text-secondary);
+  transition: var(--transition-fast);
+}
+
+.code-team-tab:hover {
+  color: var(--color-text-primary);
+}
+
+.code-team-tab--active,
+.code-team-tab--active:hover {
+  color: var(--color-primary);
+  border-bottom-color: var(--color-primary);
+}
+
+.code-team-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}

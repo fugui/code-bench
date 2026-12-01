@@ -4,6 +4,7 @@ import { appNavigatePath } from '../config';
 import TeamsTab from './TeamsTab';
 import Repositories from './Repositories';
 import ArchitectureTab from './ArchitectureTab';
+import './TeamManagement.css';
 
 type TeamTab = 'departments' | 'repositories' | 'architecture';
 
@@ -17,33 +18,29 @@ function TeamManagement() {
     navigate(appNavigatePath(`/admin/teams/${t}`), { replace: true });
   };
 
-  const tabStyle = (t: TeamTab) => ({
-    background: 'transparent',
-    border: 'none',
-    padding: '0.75rem 0',
-    fontWeight: 600,
-    fontSize: '1rem',
-    cursor: 'pointer',
-    color: activeTab === t ? 'var(--primary-color)' : 'var(--text-color)',
-    borderBottom: activeTab === t ? '2px solid var(--primary-color)' : '2px solid transparent',
-    marginBottom: '-1px',
-  } as React.CSSProperties);
+  const getTabClassName = (t: TeamTab) =>
+    `code-team-tab${activeTab === t ? ' code-team-tab--active' : ''}`;
+
+  const pageClassName =
+    activeTab === 'architecture'
+      ? 'code-team-page code-team-page--full-height'
+      : 'code-team-page';
 
   return (
-    <div style={{ padding: '2rem' }}>
-      <div style={{ display: 'flex', gap: '2rem', borderBottom: '1px solid var(--border-color)', marginBottom: '1.5rem' }}>
-        <button onClick={() => setActiveTab('departments')} style={tabStyle('departments')}>
+    <div className={pageClassName}>
+      <div className="code-team-tabs">
+        <button type="button" onClick={() => setActiveTab('departments')} className={getTabClassName('departments')}>
           部门管理
         </button>
-        <button onClick={() => setActiveTab('repositories')} style={tabStyle('repositories')}>
+        <button type="button" onClick={() => setActiveTab('repositories')} className={getTabClassName('repositories')}>
           代码仓管理
         </button>
-        <button onClick={() => setActiveTab('architecture')} style={tabStyle('architecture')}>
+        <button type="button" onClick={() => setActiveTab('architecture')} className={getTabClassName('architecture')}>
           架构元素
         </button>
       </div>
 
-      <div style={{ minHeight: '500px' }}>
+      <div className="code-team-body">
         {activeTab === 'departments' && <TeamsTab />}
         {activeTab === 'repositories' && <Repositories />}
         {activeTab === 'architecture' && <ArchitectureTab />}
