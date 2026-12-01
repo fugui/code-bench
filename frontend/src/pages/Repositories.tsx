@@ -1,5 +1,15 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Pagination, usePagination, Drawer, useConfirm, EmptyState } from '@code/common';
+import {
+  Pagination,
+  usePagination,
+  Drawer,
+  useConfirm,
+  EmptyState,
+  DepartmentTreeSelect,
+  getDepartmentDisplayPath,
+  getShortDepartmentPath,
+  type Department,
+} from '@code/common';
 
 import { useToast } from '../components/Toast';
 import { sshToHttps, httpsToSsh, detectRepoProtocol, extractRepoPath } from '../utils/urlUtils';
@@ -98,7 +108,7 @@ function Repositories() {
     http_url: '',
     owner_id: '' as string | number,
     branch: 'master',
-    department_id: 0,
+    department_id: '' as number | '',
     product_id: '' as number | '',
     subsystem_id: '' as number | '',
     service_group: '',
@@ -106,7 +116,7 @@ function Repositories() {
     related_members: [] as string[]
   });
 
-  const [teams, setTeams] = useState<any[]>([]);
+  const [teams, setTeams] = useState<Department[]>([]);
   const [members, setMembers] = useState<any[]>([]);
   const [filterTeam, setFilterTeam] = useState<string>('');
   const [filterProductId, setFilterProductId] = useState<string>('');
@@ -132,9 +142,6 @@ function Repositories() {
       .then(data => {
         const list = Array.isArray(data) ? data : (data.items || []);
         setTeams(list);
-        if (list.length > 0) {
-          setFormData(prev => ({ ...prev, department_id: prev.department_id === 0 ? list[0].id : prev.department_id }));
-        }
       })
       .catch(console.error);
     repoFetch('/api/users?pageSize=1000')
@@ -200,7 +207,7 @@ function Repositories() {
       http_url: '',
       owner_id: members.length > 0 ? members[0].id : '',
       branch: 'master',
-      department_id: teams.length > 0 ? teams[0].id : 0,
+      department_id: '',
       product_id: products.length === 1 ? products[0].id : '',
       subsystem_id: '',
       service_group: '',
@@ -236,7 +243,7 @@ function Repositories() {
       http_url: rawHttpUrl,
       owner_id: repo.owner_id || '',
       branch: repo.branch || 'master',
-      department_id: repo.department_id || (teams.length > 0 ? teams[0].id : 0),
+      department_id: repo.department_id ?? '',
       product_id: resolvedProdId,
       subsystem_id: resolvedSubId,
       service_group: repo.service_group || '',
@@ -274,7 +281,7 @@ function Repositories() {
         http_url: formData.http_url,
         owner_id: Number(formData.owner_id) || undefined,
         branch: formData.branch,
-        department_id: Number(formData.department_id),
+        department_id: formData.department_id === '' ? null : Number(formData.department_id),
         product_id: formData.product_id ? Number(formData.product_id) : undefined,
         subsystem_id: formData.subsystem_id ? Number(formData.subsystem_id) : undefined,
         service_group: selectedSub ? selectedSub.identifier : formData.service_group,
@@ -311,7 +318,7 @@ function Repositories() {
         http_url: formData.http_url,
         owner_id: Number(formData.owner_id) || undefined,
         branch: formData.branch,
-        department_id: Number(formData.department_id),
+        department_id: formData.department_id === '' ? null : Number(formData.department_id),
         product_id: formData.product_id ? Number(formData.product_id) : undefined,
         subsystem_id: formData.subsystem_id ? Number(formData.subsystem_id) : 0,
         service_group: selectedSub ? selectedSub.identifier : formData.service_group,
@@ -388,12 +395,12 @@ function Repositories() {
   };
 
   const handleOwnerChange = (id: number | '', selectedUser?: any) => {
-    let deptId = 0;
+    let deptId: number | '' = '';
     if (selectedUser) {
-      deptId = selectedUser.department_id || selectedUser.department?.id || 0;
+      deptId = selectedUser.department_id || selectedUser.department?.id || '';
     } else {
       const found = members.find(m => m.id === id);
-      deptId = found?.department_id || found?.department?.id || 0;
+      deptId = found?.department_id || found?.department?.id || '';
     }
     setFormData(prev => ({
       ...prev,
@@ -512,10 +519,16 @@ function Repositories() {
     <div className="flex-col gap-lg w-full">
       <div className="flex-between flex-wrap gap-md">
         <div className="flex-center gap-md flex-wrap">
-          <select value={filterTeam} onChange={e => handleFilterChange(setFilterTeam, e.target.value)} className="code-select">
-            <option value="">全部部门</option>
-            {teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-          </select>
+          <div style={{ minWidth: 220 }}>
+            <DepartmentTreeSelect
+              departments={teams}
+              value={filterTeam}
+              includeUnassigned
+              unassignedLabel="未分配部门"
+              placeholder="全部部门"
+              onChange={val => handleFilterChange(setFilterTeam, val === null ? '' : String(val))}
+            />
+          </div>
           <select value={filterProductId} onChange={e => handleFilterProductChange(e.target.value)} className="code-select">
             <option value="">全部产品/系统</option>
             {products.map(prod => (
@@ -629,7 +642,19 @@ function Repositories() {
                         <span style={{ color: 'var(--color-primary)' }}>{repo.name}</span>
                       )}
                     </td>
-                    <td>{repo.department?.name || '未知'}</td>
+                    <td>
+                      {(() => {
+                        const fullPath = getDepartmentDisplayPath(repo.department);
+                        if (!fullPath) {
+                          return <span className="code-badge code-badge--muted">未分配部门</span>;
+                        }
+                        return (
+                          <span title={fullPath}>
+                            {getShortDepartmentPath(fullPath, 2)}
+                          </span>
+                        );
+                      })()}
+                    </td>
                     <td>
                       {repo.owner ? (
                         <span title={repo.owner.id}>{repo.owner.name}<span className="text-muted" style={{ fontSize: '0.8rem', marginLeft: 4 }}>({repo.owner.employee_id || repo.owner.id})</span></span>
@@ -934,19 +959,20 @@ function Repositories() {
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
               <div>
                 <label style={labelStyle}>
-                  <span>归属部门 <span style={{ color: '#ef4444' }}>*</span></span>
+                  <span>归属部门</span>
                 </label>
-                <select
-                  required
+                <DepartmentTreeSelect
+                  departments={teams}
                   value={formData.department_id}
-                  onChange={e => setFormData({ ...formData, department_id: Number(e.target.value) })}
-                  style={inputStyle}
-                >
-                  {teams.length === 0 && <option value="" disabled>无可用部门</option>}
-                  {teams.map(t => (
-                    <option key={t.id} value={t.id}>{t.name}</option>
-                  ))}
-                </select>
+                  allowClear
+                  placeholder="未分配部门（请选择归属部门）"
+                  onChange={val => setFormData({ ...formData, department_id: val ?? '' })}
+                />
+                {drawerMode === 'edit' && formData.department_id === '' && (
+                  <div className="text-muted" style={{ fontSize: '0.75rem', marginTop: 4 }}>
+                    当前代码仓未分配部门（需重指派）
+                  </div>
+                )}
               </div>
 
               <div>

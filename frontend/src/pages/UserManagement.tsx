@@ -1,5 +1,16 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Pagination, usePagination, useConfirm, Modal, EmptyState } from '@code/common';
+import {
+  Pagination,
+  usePagination,
+  useConfirm,
+  Modal,
+  EmptyState,
+  DepartmentTreeSelect,
+  type Department,
+  getDepartmentDisplayPath,
+  getShortDepartmentPath,
+  useCurrentUser,
+} from '@code/common';
 
 import { useToast } from '../components/Toast';
 import { AUTH_TOKEN_KEY } from '../config';
@@ -102,7 +113,13 @@ function UserManagement() {
     });
     return [...availableRoles, ...extraRoles];
   }, [availableRoles, editUserForm.roles, roleMap]);
-  const [departments, setDepartments] = useState<any[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const [syncingUserId, setSyncingUserId] = useState<number | null>(null);
+  const { user: currentUser } = useCurrentUser({ tokenKey: AUTH_TOKEN_KEY });
+  const isSuperAdmin = Boolean(
+    currentUser?.is_admin ||
+      (Array.isArray(currentUser?.roles) && currentUser.roles.includes('super_admin'))
+  );
 
   // Pagination states
   const { page, pageSize, setPage } = usePagination({ defaultPageSize: 25 });
@@ -139,7 +156,7 @@ function UserManagement() {
   };
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterDept, setFilterDept] = useState<string | number>('');
+  const [filterDept, setFilterDept] = useState<number | null>(null);
   const [sortBy, setSortBy] = useState<string>('last_login');
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
 
@@ -154,8 +171,8 @@ function UserManagement() {
       if (searchQuery) {
         params.append('search', searchQuery);
       }
-      if (filterDept) {
-        params.append('department_id', filterDept.toString());
+      if (filterDept !== null) {
+        params.append('department_id', String(filterDept));
       }
       const res = await fetch(`/api/users?${params.toString()}`, {
         headers: { 'Authorization': `Bearer ${localStorage.getItem(AUTH_TOKEN_KEY)}` }
@@ -403,19 +420,18 @@ function UserManagement() {
             className="code-input"
             style={{ width: 220 }}
           />
-          <select
+          <DepartmentTreeSelect
+            departments={departments}
             value={filterDept}
-            onChange={e => {
-              setFilterDept(e.target.value);
+            onChange={val => {
+              setFilterDept(val);
               setPage(1);
             }}
-            className="code-select"
-          >
-            <option value="">全部部门</option>
-            {departments.map(d => (
-              <option key={d.id} value={d.id}>{d.name}</option>
-            ))}
-          </select>
+            includeUnassigned
+            unassignedLabel="未分配部门"
+            placeholder="全部部门"
+            style={{ minWidth: 220 }}
+          />
         </div>
         <div className="flex-center gap-sm">
           <button type="button" className="btn btn-primary" onClick={() => setIsUserModalOpen(true)}>+ 分配新系统账号</button>
@@ -476,7 +492,13 @@ function UserManagement() {
                     <td style={{ fontWeight: 500 }}>{u.email || u.username}</td>
                     <td>{u.name || '-'}</td>
                     <td>{u.employee_id || <span className="text-muted">-</span>}</td>
-                    <td>{u.department?.name || <span className="text-muted">-</span>}</td>
+                    <td>
+                      {(() => {
+                        const fullPath = getDepartmentDisplayPath(u.department, u.dept_path);
+                        if (!fullPath) return <span className="text-muted">未分配部门</span>;
+                        return <span title={fullPath}>{getShortDepartmentPath(fullPath, 2)}</span>;
+                      })()}
+                    </td>
                     <td>
                       {u.reg_method === 'sso' ? (
                         <span className="code-badge code-badge--primary">SSO 单点</span>
@@ -531,6 +553,38 @@ function UserManagement() {
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <div className="flex-center gap-xs" style={{ justifyContent: 'flex-end' }}>
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            title="从 iData 同步组织架构"
+                            disabled={syncingUserId === u.id}
+                            onClick={async () => {
+                              setSyncingUserId(u.id);
+                              try {
+                                const res = await fetch(`/api/users/${u.id}/sync-department`, {
+                                  method: 'POST',
+                                  headers: { 'Authorization': `Bearer ${localStorage.getItem(AUTH_TOKEN_KEY)}` },
+                                });
+                                const data = await res.json().catch(() => ({}));
+                                if (res.ok) {
+                                  showToast(data.message || '部门同步成功', 'success');
+                                  fetchUsers(page, pageSize);
+                                } else {
+                                  showToast(data.error || '同步部门失败', 'error');
+                                }
+                              } catch (err) {
+                                console.error(err);
+                                showToast('网络错误，同步失败', 'error');
+                              } finally {
+                                setSyncingUserId(null);
+                              }
+                            }}
+                            className="btn btn-secondary"
+                            style={{ padding: '4px 6px' }}
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" /></svg>
+                          </button>
+                        )}
                         <button
                           type="button"
                           title="编辑用户"
@@ -619,12 +673,13 @@ function UserManagement() {
             </div>
             <div>
               <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem', color: 'var(--text-color)', fontWeight: 500 }}>所属部门</label>
-              <select required value={newUserForm.department_id} onChange={e => setNewUserForm({ ...newUserForm, department_id: e.target.value })} style={{ width: '100%', boxSizing: 'border-box', padding: '0.6rem', borderRadius: '4px', border: '1px solid var(--border-color)', outline: 'none', background: 'var(--bg-color)', color: 'var(--text-color)' }}>
-                <option value="">请选择部门</option>
-                {departments.map(d => (
-                  <option key={d.id} value={d.id}>{d.name}</option>
-                ))}
-              </select>
+              <DepartmentTreeSelect
+                departments={departments}
+                value={newUserForm.department_id || null}
+                onChange={val => setNewUserForm({ ...newUserForm, department_id: val ?? '' })}
+                allowClear={false}
+                placeholder="请选择部门"
+              />
             </div>
           </div>
           <div style={{ width: '100%', boxSizing: 'border-box' }}>
@@ -688,12 +743,13 @@ function UserManagement() {
             </div>
             <div>
               <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem', color: 'var(--text-color)', fontWeight: 500 }}>所属部门</label>
-              <select required value={editUserForm.department_id} onChange={e => setEditUserForm({ ...editUserForm, department_id: e.target.value })} style={{ width: '100%', boxSizing: 'border-box', padding: '0.6rem', borderRadius: '4px', border: '1px solid var(--border-color)', outline: 'none', background: 'var(--bg-color)', color: 'var(--text-color)' }}>
-                <option value="">请选择部门</option>
-                {departments.map(d => (
-                  <option key={d.id} value={d.id}>{d.name}</option>
-                ))}
-              </select>
+              <DepartmentTreeSelect
+                departments={departments}
+                value={editUserForm.department_id || null}
+                onChange={val => setEditUserForm({ ...editUserForm, department_id: val ?? '' })}
+                allowClear={false}
+                placeholder="请选择部门"
+              />
             </div>
           </div>
           <div style={{ width: '100%', boxSizing: 'border-box' }}>
