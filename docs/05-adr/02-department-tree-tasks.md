@@ -89,21 +89,37 @@ CREATE INDEX IF NOT EXISTS idx_users_id_path ON users (id_path text_pattern_ops)
 
 ### 阶段 1：P0 SDD 定稿 + P1 共享底座与全仓去多头 DDL（M-2 前硬门禁）
 - [x] **S1-1**：ADR-02 文档定稿（v2.1 `Accepted`）与任务分解文档创建（`code-bench`）。
-- [ ] **S1-2**：`code-common` 后端模型升级、`gormdb` 开启 `IgnoreRelationshipsWhenMigrating`、`depttree` 包（含 `TestBuildIDPath`、`TestResolveSubtreeIDs_PrefixIsolation`、`TestResolveSubtreeIDs_BFSFallbackAndCycle`、`TestRollupCounts`、`TestResolveNearestLeader`）。
-- [ ] **S1-3**：`code-common` 前端 `@code/common` 类型/工具/组件升级与 `<DepartmentTreeSelect>` + `departmentUtils.test.ts`。
-- [ ] **S1-4**：`code-pdm`、`code-contract`、`code-pipeline`、`code-shield`、`code-archdoc`、`code-bench` 生产停止 `AutoMigrate` 共享表、`code-pipeline` 去本地 `Department` 与默认种子、全仓适配 `Repository.DepartmentID *uint`，各仓 `make test && make lint && make build` 全绿并推送。
+- [x] **S1-2**：`code-common` 后端模型升级、`gormdb` 开启 `IgnoreRelationshipsWhenMigrating`、`depttree` 包（含 `TestBuildIDPath`、`TestResolveSubtreeIDs_PrefixIsolation`、`TestResolveSubtreeIDs_BFSFallbackAndCycle`、`TestRollupCounts`、`TestResolveNearestLeader`）。
+- [x] **S1-3**：`code-common` 前端 `@code/common` 类型/工具/组件升级与 `<DepartmentTreeSelect>` + `departmentUtils.test.ts`。
+- [x] **S1-4**：`code-pdm`、`code-contract`、`code-pipeline`、`code-shield`、`code-archdoc`、`code-bench` 生产停止 `AutoMigrate` 共享表、`code-pipeline` 去本地 `Department` 与默认种子、全仓适配 `Repository.DepartmentID *uint`，各仓 `make test && make lint && make build` 全绿并推送。
 
 ### 阶段 2：`code-bench` 索引迁移、iData 多级同步引擎与按名查找全量修复
-- [ ] **S2-1**：`OrgAuthConfig` 扩展、`config.yaml.example` `org_auth` 缩进修复与单测。
-- [ ] **S2-2**：`EnsureDepartmentTreeIndexes` M-2 幂等索引助手与 PG 隔离库单测。
-- [ ] **S2-3**：重构 `idata.go`/`orgsync.go`（L1~L14 动态链、并发安全建节点、改名/调父级联刷新、P0-V2 空主管不清空、换主管感知、短超时同步等待、屏蔽 `dept_api_url`、`POST /api/users/:id/sync-department`）。
-- [ ] **S2-4**：修复 `GetDepartments`（消 N+1 上卷）、`UpdateDepartment`/`DeleteDepartment`/`ImportDepartments`/`UpdateMyDepartment`、`GetUsers`/`CreateUser`/`UpdateUser`/`ImportUsers`/`ExportUsers`、`GetRepos`/`ImportRepos`、`scripts/import_archinfo.py`（禁静默回退 `dept_list[0]`），补齐单测并全绿推送。
+- [x] **S2-1**：`OrgAuthConfig` 扩展、`config.yaml.example` `org_auth` 缩进修复与单测。
+- [x] **S2-2**：`EnsureDepartmentTreeIndexes` M-2 幂等索引助手与 PG 隔离库单测。
+- [x] **S2-3**：重构 `idata.go`/`orgsync.go`（L1~L14 动态链、并发安全建节点、改名/调父级联刷新、P0-V2 空主管不清空、换主管感知、短超时同步等待、屏蔽 `dept_api_url`、`POST /api/users/:id/sync-department`）。
+- [x] **S2-4**：修复 `GetDepartments`（消 N+1 上卷）、`UpdateDepartment`/`DeleteDepartment`/`ImportDepartments`/`UpdateMyDepartment`、`GetUsers`/`CreateUser`/`UpdateUser`/`ImportUsers`/`ExportUsers`、`GetRepos`/`ImportRepos`、`scripts/import_archinfo.py`（禁静默回退 `dept_list[0]`），补齐单测并全绿推送。
 
 ### 阶段 3：跨仓 P0/P1 业务与前端树化适配
-- [ ] **S3-1**：`code-bench` 前端 `Repositories.tsx`（修 L239 误填 `teams[0].id`）、`TeamsTab.tsx`、`UserManagement.tsx` 树化。
-- [ ] **S3-2**：`code-shield` 专项治理全链路 `department_id` 树聚合与下钻、筛选/定时/工作台切子树、`notifier.go` 主管回溯、死代码清理与单测。
-- [ ] **S3-3**：`code-pipeline`、`code-archdoc`、`code-contract` 子树筛选与 `dept_path` 消歧及单测。
+- [x] **S3-1**：`code-bench` 前端 `Repositories.tsx`（修 L239 误填 `teams[0].id`）、`TeamsTab.tsx`、`UserManagement.tsx` 树化。
+- [x] **S3-2**：`code-shield` 专项治理全链路 `department_id` 树聚合与下钻、筛选/定时/工作台切子树、`notifier.go` 主管回溯、死代码清理与单测。
+- [x] **S3-3**：`code-pipeline`、`code-archdoc`、`code-contract` 子树筛选与 `dept_path` 消歧及单测。
 
 ### 阶段 4：存量 5 表迁移工具、回滚与全仓回归验证
-- [ ] **S4-1**：`code-bench/internal/deptmigrate` + `scripts/migrate_department_tree.go`（`m2` / `precheck` / `m3` / `verify` / `rollback` 五大模式），严格落盘 5 表清理 CSV 报告与回滚快照。
-- [ ] **S4-2**：M-2 -> M-3 -> M-6 -> 多仓重启校验 -> `rollback` 端到端 TDD 集成测试通过，提交推送并输出上线 Runbook。
+- [x] **S4-1**：`code-bench/internal/deptmigrate` + `scripts/migrate_department_tree.go`（`m2` / `precheck` / `m3` / `verify` / `rollback` 五大模式），严格落盘 5 表清理 CSV 报告与回滚快照。
+- [x] **S4-2**：M-2 -> M-3 -> M-6 -> `rollback` 端到端 TDD 集成测试通过，提交推送并输出上线 Runbook。
+
+---
+
+## 5. 生产上线与回滚 Runbook
+
+1. **M-1（硬门禁先升全部二进制）**：按顺序发布 `code-pdm`、`code-pipeline`、`code-contract`、`code-shield`、`code-archdoc`，确认各服务健康启动；随后发布 `code-bench` 完成新字段 `AutoMigrate`（此时 `org_auth.enabled` 可先保持原值）。
+2. **M-2（索引改造）**：低峰窗口执行 `go run scripts/migrate_department_tree.go --mode=m2 --config=config.yaml`，删除旧 `idx_departments_name` 唯一索引并建树形 4 个新索引。
+3. **只读预检 & 人工复核**：执行 `--mode=precheck --out-csv=./precheck_mapping.csv` 导出存量部门映射草案（不落库未登录部门），由管理员核对 `ambiguous` / `unmatched` 行并微调 `action(merge/delete)`。
+4. **M-3 空跑预演 & 正式执行**：
+   - 先加 `--dry-run` 检查产出的 `cleanup_report.csv` 与 `snapshot.json`（核对 `managed_repositories` 与 `schedule_configs` 高优清单）；
+   - 确认无误后去掉 `--dry-run` 正式执行 `--mode=m3 --mapping-csv=./mapping_reviewed.csv --report-dir=./dept_migrate_artifacts/`。
+5. **M-6 验证与放量**：
+   - 执行 `--mode=verify` 确认 `passed: true`；
+   - 开启 `auth.org_auth.enabled: true` 重启 `code-bench`，触发 1 个用户 `POST /api/users/:id/sync-department` 验证多级链、Leader 解析与前端 `<DepartmentTreeSelect>`；
+   - 重启 `code-shield`/`code-pipeline`/`code-contract`/`code-pdm`/`code-archdoc`，确认无服务重建旧唯一索引。
+6. **紧急回滚**：若 M-3 后发现映射有误，立即执行 `--mode=rollback --snapshot=./dept_migrate_artifacts/snapshot.json` 在单事务内恢复全部 6 张表状态。
