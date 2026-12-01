@@ -19,7 +19,7 @@ code-bench/docs/
 │   ├── 05-联调构建与生产部署指南.md
 │   └── 06-上线前自检清单与常见问题排查.md
 └── 05-adr/                                               # 📐 架构决策记录（Architecture Decision Records）
-    └── 01-arch-element-product-tier-and-metadata-extension.md  # ADR-01：架构元素四级层级演进与工程构建/职能域元数据扩展提案
+    └── 01-arch-element-product-tier-and-metadata-extension.md  # ADR-01：架构元素四级层级演进、外键消歧与元数据扩展（Accepted）
 ```
 
 ---
@@ -40,7 +40,7 @@ code-bench/docs/
 ### 3. `05-adr/`（架构决策记录 ADR）
 * **面向读者**：平台架构师、主数据与下游子系统研发负责人。
 * **核心内容**：
-  * [ADR-01: 架构元素四级层级演进（引入产品/系统层）与工程构建/职能域元数据扩展](./05-adr/01-arch-element-product-tier-and-metadata-extension.md)：明确在 `architecture_elements` 上引入顶层 `product`（产品/系统）层级，扩展 `build_dir` / `artifacts` / `fd_code` 元数据，规范 `code-archdoc` 与 `code-pipeline` 跨仓联动契约，并制定 `archinfo.xlsx` 六阶段幂等导入方案与工作量/风险评估。
+  * [ADR-01: 架构元素四级层级演进（引入产品/系统层）与工程构建/职能域元数据扩展](./05-adr/01-arch-element-product-tier-and-metadata-extension.md)（`Accepted`）：明确 `product`（产品/系统）严格四级演进与「产品 A」自动收拢、跨产品同名子系统下的 `repositories.subsystem_id` 外键消歧、`build_dir` / `artifacts` / `fd_code` 元数据扩展、`archinfo.xlsx` 六阶段幂等导入，以及 `code-bench` / `code-shield` / `code-archdoc` / `code-pipeline` 全平台「先选产品、再选子系统」两级级联筛选方案。
 
 ---
 
