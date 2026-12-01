@@ -49,34 +49,38 @@ auth:
       employee_id: "employee_id"
       unique_id: "unique_id"
       employee_type: "employee_type"
-    dept_api_url: ""                 # 部门信息同步 API 地址（可选）
+    dept_api_url: ""                 # 部门信息同步 API 地址（已废弃；org_auth.enabled=true 时会自动屏蔽）
 
-    # ── iData (APIG 网关) 组织人事接口配置 ──
-    # SSO 登录成功后自动按 uid 反查 HR 部门并同步到本地 departments 表，
-    # 失败不阻塞登录，用户仍可通过 /me/department 手动选择部门兜底。
-    org_auth:
-      enabled: false                                           # 是否启用 iData 部门自动同步
-      sync_on_login: true                                      # 是否在 SSO 登录时触发同步
-      base_url: "https://apig.hieds.net/api/"                  # APIG 网关基地址
-      person_info_path: "/idata/hr/v2/projects/{projectId}/getBatchPersonInfo"
-      project_id: ""                                           # APIG 项目 ID (请求头 X-HW-ID)
-      tenant_id: ""                                            # 租户 ID (请求头 tenant_id)
-      app_id: ""                                               # 应用 ID（预留）
-      app_key: ""                                              # 接口授权 Key (X-HW-APPKEY)，建议勿明文提交，使用 app_key_env
-      app_key_env: "ORG_AUTH_APP_KEY"                          # 存放 AppKey 的环境变量名，非空时优先于 app_key
-      lang: "zh_CN"                                            # 语言
-      uid_source: "unique_id"                                  # iData 查询标识取自哪个 SSO 字段: unique_id | employee_id | email
-                                                               #   unique_id   → 按 uuid 查询（SSO uuid 与 iData uuid 一致，最可靠，推荐）
-                                                               #   employee_id → 按 employee_number 查询（SSO cn 字段为 "姓名 工号"，自动提取末尾工号）
-                                                               #   email       → 按 person_mail 查询
-                                                               #   首选来源取不到值时按 unique_id → employee_id → email 兜底
-      system_person_type: "1"                                  # 请求参数：人员类型过滤
-      formal_type_values: ["EMP"]                              # 响应过滤：system_person_type 白名单（留空不限制）
-      formal_type2_values: ["Employee"]                        # 响应过滤：system_person_type2 白名单（留空不限制）
-      page_size: 20
-      cur_page: 1
-      connect_timeout: 5s                                      # 建立连接超时
-      read_timeout: 30s                                        # 响应读取超时
+  # ── iData (APIG 网关) 组织人事接口配置 ──
+  # SSO 登录成功后自动按 uuid/uid 反查 HR 多级部门并同步到本地 departments 树，
+  # 登录回调短超时等待后转后台异步完成，绝不阻塞登录。
+  org_auth:
+    enabled: false                                           # 是否启用 iData 部门自动同步
+    sync_on_login: true                                      # 是否在 SSO 登录时触发同步（严格登录驱动）
+    base_url: "https://apig.hieds.net/api/"                  # APIG 网关基地址
+    person_info_path: "/idata/hr/v2/projects/{projectId}/getBatchPersonInfo"
+    project_id: ""                                           # APIG 项目 ID (请求头 X-HW-ID)
+    tenant_id: ""                                            # 租户 ID (请求头 tenant_id)
+    app_id: ""                                               # 应用 ID（预留）
+    app_key: ""                                              # 接口授权 Key (X-HW-APPKEY)，建议勿明文提交，使用 app_key_env
+    app_key_env: "ORG_AUTH_APP_KEY"                          # 存放 AppKey 的环境变量名，非空时优先于 app_key
+    lang: "zh_CN"                                            # 语言
+    uid_source: "unique_id"                                  # iData 查询标识取自哪个 SSO 字段: unique_id | employee_id | email
+                                                             #   unique_id   → 按 uuid 查询（SSO uuid 与 iData uuid 一致，最可靠，推荐）
+                                                             #   employee_id → 按 employee_number 查询（SSO cn 字段为 "姓名 工号"，自动提取末尾工号）
+                                                             #   email       → 按 person_mail 查询
+                                                             #   首选来源取不到值时按 unique_id → employee_id → email 兜底
+    system_person_type: "1"                                  # 请求参数：人员类型过滤
+    formal_type_values: ["EMP"]                              # 响应过滤：system_person_type 白名单（留空不限制）
+    formal_type2_values: ["Employee"]                        # 响应过滤：system_person_type2 白名单（留空不限制）
+    exclude_status_values: []                                # person_status 排除名单（P0-V1 已核实默认空）
+    page_size: 20
+    cur_page: 1
+    connect_timeout: 5s                                      # 建立连接超时
+    read_timeout: 30s                                        # 响应读取超时
+    sync_wait_timeout: 1500ms                                # 登录回调同步等待上限，超时自动转后台 goroutine
+    resolve_leader: true                                     # 是否按 org_manager_number 自动覆盖部门负责人
+    auto_reassign_repos: false                               # 是否在登录同步后自动补救同名空部门仓库（默认关）
 
 # ── 微前端子应用网关与动态加载配置 (Gateways / Micro-Frontends) ──
 # code-bench 支持插件化运行时动态加载微前端应用，完全无需修改代码，即插即用。

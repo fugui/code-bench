@@ -155,3 +155,113 @@ func TestUpdateMyDepartment_ValidationAndAuth(t *testing.T) {
 		t.Fatalf("expected 404 for missing user, got %d", wNotFound.Code)
 	}
 }
+
+func TestDeptDisplayPath(t *testing.T) {
+	if got := deptDisplayPath(nil); got != "" {
+		t.Fatalf("expected empty for nil, got %q", got)
+	}
+	if got := deptDisplayPath(&models.Department{Name: "系统组", DeptPath: "公司/系统组"}); got != "公司/系统组" {
+		t.Fatalf("expected full dept_path, got %q", got)
+	}
+	if got := deptDisplayPath(&models.Department{Name: "系统组"}); got != "系统组" {
+		t.Fatalf("expected fallback name, got %q", got)
+	}
+}
+
+func TestDepartmentTreeCRUDAndAmbiguity_IsolatedPG(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/api/departments", GetDepartments)
+	r.POST("/api/departments", CreateDepartment)
+	r.PATCH("/api/departments/:id", UpdateDepartment)
+	r.DELETE("/api/departments/:id", DeleteDepartment)
+
+	// 1. 创建两级本地部门并验证 id_path / dept_path
+	wRoot1 := httptest.NewRecorder()
+	reqRoot1, _ := http.NewRequest(http.MethodPost, "/api/departments", bytes.NewBufferString(`{"name":"事业部A"}`))
+	reqRoot1.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wRoot1, reqRoot1)
+	if wRoot1.Code != http.StatusCreated {
+		t.Fatalf("create root1 failed: %d %s", wRoot1.Code, wRoot1.Body.String())
+	}
+	var root1 models.Department
+	_ = json.Unmarshal(wRoot1.Body.Bytes(), &root1)
+
+	wRoot2 := httptest.NewRecorder()
+	reqRoot2, _ := http.NewRequest(http.MethodPost, "/api/departments", bytes.NewBufferString(`{"name":"事业部B"}`))
+	reqRoot2.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wRoot2, reqRoot2)
+	var root2 models.Department
+	_ = json.Unmarshal(wRoot2.Body.Bytes(), &root2)
+
+	// 跨父级同名部门应成功创建
+	c1Body, _ := json.Marshal(map[string]interface{}{"name": "测试组", "parent_id": root1.ID})
+	wC1 := httptest.NewRecorder()
+	reqC1, _ := http.NewRequest(http.MethodPost, "/api/departments", bytes.NewBuffer(c1Body))
+	reqC1.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wC1, reqC1)
+	if wC1.Code != http.StatusCreated {
+		t.Fatalf("create child1 failed: %d %s", wC1.Code, wC1.Body.String())
+	}
+	var c1 models.Department
+	_ = json.Unmarshal(wC1.Body.Bytes(), &c1)
+	if c1.DeptPath != "事业部A/测试组" || c1.IDPath == "" {
+		t.Fatalf("unexpected child1 paths: %+v", c1)
+	}
+
+	c2Body, _ := json.Marshal(map[string]interface{}{"name": "测试组", "parent_id": root2.ID})
+	wC2 := httptest.NewRecorder()
+	reqC2, _ := http.NewRequest(http.MethodPost, "/api/departments", bytes.NewBuffer(c2Body))
+	reqC2.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wC2, reqC2)
+	if wC2.Code != http.StatusCreated {
+		t.Fatalf("create child2 failed: %d %s", wC2.Code, wC2.Body.String())
+	}
+
+	// 2. 删除含子部门的父节点应返回 409
+	wDelRoot := httptest.NewRecorder()
+	reqDelRoot, _ := http.NewRequest(http.MethodDelete, "/api/departments/"+jsonNumID(root1.ID), nil)
+	r.ServeHTTP(wDelRoot, reqDelRoot)
+	if wDelRoot.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when deleting parent with children, got %d: %s", wDelRoot.Code, wDelRoot.Body.String())
+	}
+
+	// 3. UpdateMyDepartment 同名歧义返回 409，完整路径精确命中
+	u := models.User{Email: "ambig@example.com", Name: "歧义测试", IsActive: true}
+	_ = db.Create(&u).Error
+	wAmbig := performUpdateMyDepartment(t, &u.ID, `{"department":"测试组"}`)
+	if wAmbig.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for ambiguous department name, got %d: %s", wAmbig.Code, wAmbig.Body.String())
+	}
+	wExact := performUpdateMyDepartment(t, &u.ID, `{"department":"事业部A/测试组"}`)
+	if wExact.Code != http.StatusOK {
+		t.Fatalf("expected 200 for full dept_path, got %d: %s", wExact.Code, wExact.Body.String())
+	}
+
+	// 4. iData 同步节点禁止改名和删除
+	idataDept := models.Department{Name: "iData部门", DeptCode: "ID01", ExtSource: "idata"}
+	_ = db.Create(&idataDept).Error
+	wRenameIdata := httptest.NewRecorder()
+	reqRename, _ := http.NewRequest(http.MethodPatch, "/api/departments/"+jsonNumID(idataDept.ID), bytes.NewBufferString(`{"name":"新名字"}`))
+	reqRename.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wRenameIdata, reqRename)
+	if wRenameIdata.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when renaming idata dept, got %d", wRenameIdata.Code)
+	}
+	wDelIdata := httptest.NewRecorder()
+	reqDelIdata, _ := http.NewRequest(http.MethodDelete, "/api/departments/"+jsonNumID(idataDept.ID), nil)
+	r.ServeHTTP(wDelIdata, reqDelIdata)
+	if wDelIdata.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when deleting idata dept, got %d", wDelIdata.Code)
+	}
+}
+
+func jsonNumID(id uint) string {
+	b, _ := json.Marshal(id)
+	return string(b)
+}

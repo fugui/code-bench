@@ -27,8 +27,44 @@ func TestIdataPersonInfo_DepartmentHelpers(t *testing.T) {
 	}
 
 	empty := IdataPersonInfo{}
-	if empty.DirectDepartmentName() != "" || empty.DepartmentPath() != "" {
+	if empty.DirectDepartmentName() != "" || empty.DepartmentPath() != "" || len(empty.DepartmentChain()) != 0 {
 		t.Fatalf("expected empty department helpers for zero struct")
+	}
+
+	// 验证 L1~L14 动态反序列化与 org_manager_number 解析
+	rawJSON := []byte(`{
+		"uid": "f00025639",
+		"uuid": "uuid-abc",
+		"dept_code": "D10",
+		"org_manager_number": "00001683",
+		"l1_dept_code": "D1", "l1_name": "新凯来",
+		"l2_dept_code": "D2", "l2_name": "装备业务一部",
+		"l9_dept_code": "D9", "l9_name": "前沿预研部",
+		"l10_name": "十级微组"
+	}`)
+	var parsed IdataPersonInfo
+	if err := json.Unmarshal(rawJSON, &parsed); err != nil {
+		t.Fatalf("Unmarshal IdataPersonInfo failed: %v", err)
+	}
+	if parsed.OrgManagerNumber != "00001683" || parsed.UUID != "uuid-abc" {
+		t.Fatalf("unexpected manager/uuid: %+v", parsed)
+	}
+	chain := parsed.DepartmentChain()
+	if len(chain) != 4 {
+		t.Fatalf("expected 4 chain nodes, got %d: %+v", len(chain), chain)
+	}
+	if chain[2].Level != 9 || chain[2].DeptCode != "D9" || chain[2].Name != "前沿预研部" {
+		t.Fatalf("unexpected L9 node: %+v", chain[2])
+	}
+	// L10 无 l10_dept_code 时应回填直属 dept_code "D10"
+	if chain[3].Level != 10 || chain[3].DeptCode != "D10" || chain[3].Name != "十级微组" {
+		t.Fatalf("unexpected L10 node with fallback dept_code: %+v", chain[3])
+	}
+	if got := parsed.DirectDepartmentName(); got != "十级微组" {
+		t.Fatalf("expected direct dept '十级微组', got %q", got)
+	}
+	if got := parsed.DepartmentPath(); got != "新凯来/装备业务一部/前沿预研部/十级微组" {
+		t.Fatalf("unexpected full path: %q", got)
 	}
 }
 

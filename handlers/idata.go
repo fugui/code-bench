@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -14,7 +13,6 @@ import (
 	commonAudit "code-common/backend/audit"
 	commonModels "code-common/backend/models"
 
-	"code-bench/database"
 	"code-bench/models"
 )
 
@@ -38,17 +36,26 @@ type IdataRequest struct {
 	CurPage          string `json:"curPage"`
 }
 
-// IdataPersonInfo getBatchPersonInfo 返回的人员信息（仅映射业务所需字段，
-// 其余字段由 json 忽略）。部门为 L1~L14 多级结构，最深层级即直属部门。
+// IdataDeptNode 表示 iData 返回的单级部门节点。
+type IdataDeptNode struct {
+	Level    int    `json:"level"`
+	DeptCode string `json:"dept_code"`
+	Name     string `json:"name"`
+}
+
+// IdataPersonInfo getBatchPersonInfo 返回的人员信息（支持 L1~L14 动态部门层级与主管工号）。
 type IdataPersonInfo struct {
 	UID               string `json:"uid"` // w3 账号，如 f00025639
+	UUID              string `json:"uuid"`
 	W3Account         string `json:"w3account"`
 	EmployeeNumber    string `json:"employee_number"` // 工号，带前导零
 	FullName          string `json:"full_name"`       // 中文姓名
 	EnglishName       string `json:"english_name"`
 	PersonMail        string `json:"person_mail"`
-	DeptCode          string `json:"dept_code"`           // 直属部门编码
-	DeptLevel         string `json:"dept_level"`          // 直属部门层级，如 "4"
+	DeptCode          string `json:"dept_code"`          // 直属部门编码
+	DeptLevel         string `json:"dept_level"`         // 直属部门层级，如 "4"
+	OrgManagerNumber  string `json:"org_manager_number"` // 直属部门负责人工号
+	LastUpdateDate    string `json:"last_update_date"`
 	SystemPersonType  string `json:"system_person_type"`  // 如 EMP
 	SystemPersonType2 string `json:"system_person_type2"` // 如 Employee
 	PersonStatus      string `json:"person_status"`
@@ -68,32 +75,105 @@ type IdataPersonInfo struct {
 	L7Name            string `json:"l7_name"`
 	L8DeptCode        string `json:"l8_dept_code"`
 	L8Name            string `json:"l8_name"`
+
+	ExtraLevels map[int]IdataDeptNode `json:"-"`
 }
 
-// DirectDepartmentName 返回最深层级的非空部门名（即直属部门），如 "软件系统组"。
-func (p *IdataPersonInfo) DirectDepartmentName() string {
-	names := []string{p.L8Name, p.L7Name, p.L6Name, p.L5Name, p.L4Name, p.L3Name, p.L2Name, p.L1Name}
-	for _, name := range names {
-		if name != "" {
-			return name
+// UnmarshalJSON 反序列化标准字段并动态提取 l9~l14 部门层级。
+func (p *IdataPersonInfo) UnmarshalJSON(data []byte) error {
+	type rawPerson IdataPersonInfo
+	var raw rawPerson
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*p = IdataPersonInfo(raw)
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err == nil {
+		for lvl := 9; lvl <= 14; lvl++ {
+			nameKey := fmt.Sprintf("l%d_name", lvl)
+			codeKey := fmt.Sprintf("l%d_dept_code", lvl)
+			var nameVal, codeVal string
+			if rawName, ok := fields[nameKey]; ok {
+				_ = json.Unmarshal(rawName, &nameVal)
+			}
+			if rawCode, ok := fields[codeKey]; ok {
+				_ = json.Unmarshal(rawCode, &codeVal)
+			}
+			nameVal = strings.TrimSpace(nameVal)
+			codeVal = strings.TrimSpace(codeVal)
+			if nameVal != "" || codeVal != "" {
+				if p.ExtraLevels == nil {
+					p.ExtraLevels = make(map[int]IdataDeptNode)
+				}
+				p.ExtraLevels[lvl] = IdataDeptNode{
+					Level:    lvl,
+					DeptCode: codeVal,
+					Name:     nameVal,
+				}
+			}
 		}
 	}
-	return ""
+	return nil
 }
 
-// DepartmentPath 返回 L1→直属部门 的完整部门路径（跳过空层级），
-// 如 "新凯来/装备业务一部/软件工程部/软件系统组"。
-func (p *IdataPersonInfo) DepartmentPath() string {
+// DepartmentChain 按 L1→L14 顺序返回非空部门节点链路。
+func (p *IdataPersonInfo) DepartmentChain() []IdataDeptNode {
 	pairs := [][2]string{
 		{p.L1DeptCode, p.L1Name}, {p.L2DeptCode, p.L2Name}, {p.L3DeptCode, p.L3Name},
 		{p.L4DeptCode, p.L4Name}, {p.L5DeptCode, p.L5Name}, {p.L6DeptCode, p.L6Name},
 		{p.L7DeptCode, p.L7Name}, {p.L8DeptCode, p.L8Name},
 	}
-	var parts []string
-	for _, pair := range pairs {
-		if pair[1] != "" {
-			parts = append(parts, pair[1])
+	chain := make([]IdataDeptNode, 0, 8)
+	for i, pair := range pairs {
+		name := strings.TrimSpace(pair[1])
+		code := strings.TrimSpace(pair[0])
+		if name != "" {
+			chain = append(chain, IdataDeptNode{
+				Level:    i + 1,
+				DeptCode: code,
+				Name:     name,
+			})
 		}
+	}
+	for lvl := 9; lvl <= 14; lvl++ {
+		if extra, ok := p.ExtraLevels[lvl]; ok {
+			name := strings.TrimSpace(extra.Name)
+			code := strings.TrimSpace(extra.DeptCode)
+			if name != "" {
+				chain = append(chain, IdataDeptNode{
+					Level:    lvl,
+					DeptCode: code,
+					Name:     name,
+				})
+			}
+		}
+	}
+	if len(chain) > 0 && chain[len(chain)-1].DeptCode == "" && strings.TrimSpace(p.DeptCode) != "" {
+		chain[len(chain)-1].DeptCode = strings.TrimSpace(p.DeptCode)
+	}
+	return chain
+}
+
+// DirectDepartmentName 返回最深层级的非空部门名（即直属部门），如 "软件系统组"。
+func (p *IdataPersonInfo) DirectDepartmentName() string {
+	chain := p.DepartmentChain()
+	if len(chain) == 0 {
+		return ""
+	}
+	return chain[len(chain)-1].Name
+}
+
+// DepartmentPath 返回 L1→直属部门 的完整部门路径（跳过空层级），
+// 如 "新凯来/装备业务一部/软件工程部/软件系统组"。
+func (p *IdataPersonInfo) DepartmentPath() string {
+	chain := p.DepartmentChain()
+	if len(chain) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(chain))
+	for _, node := range chain {
+		parts = append(parts, node.Name)
 	}
 	return strings.Join(parts, "/")
 }
@@ -310,6 +390,19 @@ func matchAny(value string, whitelist []string) bool {
 	return false
 }
 
+// matchExcluded 判断 value 是否命中排除名单；名单为空返回 false（不排除）。
+func matchExcluded(value string, blacklist []string) bool {
+	if len(blacklist) == 0 {
+		return false
+	}
+	for _, v := range blacklist {
+		if v == value {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveOrgAuthIdentity 按配置的 uid_source 从 SSO 回调字段中解析 iData 查询标识，
 // 返回 (查询字段, 值)。查询字段映射:
 //   - unique_id   → uuid    (SSO uuid 与 iData uuid 一致，最可靠)
@@ -340,95 +433,7 @@ func resolveOrgAuthIdentity(source, employeeID, uniqueID, email string) (string,
 	return "", ""
 }
 
-// syncDepartmentFromOrgAuth SSO 登录成功后自动同步用户部门：
-// 查 iData → 提取部门 → upsert 本地 departments → 更新 users.department_id。
-// 任何失败仅记录日志并写审计，不阻塞登录流程。
-func syncDepartmentFromOrgAuth(userID uint, employeeID, uniqueID, email string) {
-	cfg := models.AppConfig.Auth.OrgAuth
-	if !cfg.Enabled || (cfg.SyncOnLogin != nil && !*cfg.SyncOnLogin) {
-		return
-	}
-	idField, idValue := resolveOrgAuthIdentity(cfg.UIDSource, employeeID, uniqueID, email)
-	if idValue == "" {
-		return
-	}
-
-	timeout := cfg.ConnectTimeout + cfg.ReadTimeout
-	if timeout <= 0 {
-		timeout = 35 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	client := NewIdataClient(cfg)
-	result, err := client.QueryPerson(ctx, idField, idValue)
-	if err != nil {
-		log.Printf("[OrgAuth] iData query failed for %s=%s: %v", idField, idValue, err)
-		auditName := email
-		if auditName == "" {
-			auditName = idValue
-		}
-		writeOrgAuthAudit(userID, auditName, "iData 查询失败: "+err.Error())
-		return
-	}
-	if len(result.Records) == 0 {
-		log.Printf("[OrgAuth] iData returned no records for %s=%s traceId=%s", idField, idValue, result.TraceID)
-		return
-	}
-
-	record := result.Records[0]
-	// 人员类型白名单过滤（ADR-02）；离职过滤不需要：P0-V1 已核实接口不返回离职人员
-	if !matchAny(record.SystemPersonType, cfg.FormalTypeValues) ||
-		!matchAny(record.SystemPersonType2, cfg.FormalType2Values) {
-		log.Printf("[OrgAuth] person type filtered out (%s/%s) for %s=%s, skip sync",
-			record.SystemPersonType, record.SystemPersonType2, idField, idValue)
-		return
-	}
-	deptName := record.DirectDepartmentName()
-	if strings.TrimSpace(deptName) == "" {
-		log.Printf("[OrgAuth] iData record has no department name, traceId=%s", result.TraceID)
-		return
-	}
-
-	var user models.User
-	if err := database.DB.First(&user, userID).Error; err != nil {
-		log.Printf("[OrgAuth] user %d not found: %v", userID, err)
-		return
-	}
-	auditName := user.Name
-	if auditName == "" {
-		auditName = user.Email
-	}
-	log.Printf("[OrgAuth] iData hit: %s <%s>, department path=%q", record.FullName, record.PersonMail, record.DepartmentPath())
-
-	var dept models.Department
-	if err := database.DB.Where("name = ?", deptName).First(&dept).Error; err != nil {
-		dept = models.Department{Name: deptName}
-		if err := database.DB.Create(&dept).Error; err != nil {
-			log.Printf("[OrgAuth] failed to create department %q: %v", deptName, err)
-			return
-		}
-	}
-
-	if user.DepartmentID != nil && *user.DepartmentID == dept.ID {
-		return // 部门未变化
-	}
-	oldDeptName := ""
-	if user.DepartmentID != nil {
-		var oldDept models.Department
-		if err := database.DB.First(&oldDept, *user.DepartmentID).Error; err == nil {
-			oldDeptName = oldDept.Name
-		}
-	}
-	if err := database.DB.Model(&models.User{}).Where("id = ?", userID).Update("department_id", dept.ID).Error; err != nil {
-		log.Printf("[OrgAuth] failed to update user %d department: %v", userID, err)
-		return
-	}
-	log.Printf("[OrgAuth] synced department for user %d: %q -> %q (source=iData)", userID, oldDeptName, deptName)
-	writeOrgAuthAudit(userID, auditName, fmt.Sprintf("%s -> %s", oldDeptName, deptName))
-}
-
-// writeOrgAuthAudit 后台协程中直接投递审计记录（无法复用基于 gin.Context 的
+// writeOrgAuthAudit 后台协程或管理员触发同步时直接投递审计记录（无法复用基于 gin.Context 的
 // SetAuditContext，故直接组装 SysAuditLog 并 Push）
 func writeOrgAuthAudit(userID uint, username, detail string) {
 	commonAudit.Push(&commonModels.SysAuditLog{

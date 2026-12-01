@@ -216,4 +216,34 @@ func TestOrgAuthConfig_ResolveAppKeyAndDefaults(t *testing.T) {
 	if orgCfg.ConnectTimeout != 5*time.Second || orgCfg.ReadTimeout != 30*time.Second {
 		t.Errorf("unexpected timeout defaults: connect=%v read=%v", orgCfg.ConnectTimeout, orgCfg.ReadTimeout)
 	}
+	if orgCfg.SyncWaitTimeout != 1500*time.Millisecond || orgCfg.EffectiveSyncWaitTimeout() != 1500*time.Millisecond {
+		t.Errorf("unexpected SyncWaitTimeout default: %v", orgCfg.SyncWaitTimeout)
+	}
+	if !orgCfg.ShouldSyncOnLogin() || !orgCfg.ShouldResolveLeader() || orgCfg.AutoReassignRepos {
+		t.Errorf("unexpected boolean defaults: sync=%v leader=%v reassign=%v",
+			orgCfg.ShouldSyncOnLogin(), orgCfg.ShouldResolveLeader(), orgCfg.AutoReassignRepos)
+	}
+}
+
+func TestConfigExample_OrgAuthIndentationAndFields(t *testing.T) {
+	origConfig := AppConfig
+	defer func() { AppConfig = origConfig }()
+	AppConfig = Config{}
+
+	if err := LoadConfig("../config.yaml.example"); err != nil {
+		t.Fatalf("LoadConfig(../config.yaml.example) failed: %v", err)
+	}
+	org := AppConfig.Auth.OrgAuth
+	if org.BaseURL != "https://apig.hieds.net/api/" {
+		t.Fatalf("expected auth.org_auth.base_url parsed (check YAML indentation), got %q", org.BaseURL)
+	}
+	if org.UIDSource != "unique_id" {
+		t.Errorf("expected uid_source='unique_id', got %q", org.UIDSource)
+	}
+	if org.SyncWaitTimeout != 1500*time.Millisecond {
+		t.Errorf("expected sync_wait_timeout=1500ms, got %v", org.SyncWaitTimeout)
+	}
+	if !org.ShouldResolveLeader() || org.AutoReassignRepos {
+		t.Errorf("unexpected leader/reassign flags: resolve_leader=%v auto_reassign=%v", org.ShouldResolveLeader(), org.AutoReassignRepos)
+	}
 }

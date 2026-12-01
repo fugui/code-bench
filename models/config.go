@@ -29,24 +29,46 @@ type DocsConfig struct {
 // OrgAuthConfig iData (APIG 网关) 组织人事接口配置，
 // 用于 SSO 登录时按 uid 反查 HR 部门并自动同步到本地 departments 表。
 type OrgAuthConfig struct {
-	Enabled           bool          `yaml:"enabled"`             // 是否启用 iData 部门自动同步
-	SyncOnLogin       *bool         `yaml:"sync_on_login"`       // 登录时是否触发同步（默认 nil 等效 true）
-	BaseURL           string        `yaml:"base_url"`            // APIG 网关基地址，如 https://apig.hieds.net/api/
-	PersonInfoPath    string        `yaml:"person_info_path"`    // 人员信息接口路径，含 {projectId} 占位符
-	ProjectID         string        `yaml:"project_id"`          // APIG 项目 ID (X-HW-ID)
-	TenantID          string        `yaml:"tenant_id"`           // 租户 ID (tenant_id)
-	AppID             string        `yaml:"app_id"`              // 应用 ID（预留，当前接口未使用）
-	AppKey            string        `yaml:"app_key"`             // 接口授权 Key (X-HW-APPKEY)，敏感信息建议用 app_key_env 注入
-	AppKeyEnv         string        `yaml:"app_key_env"`         // 存放 AppKey 的环境变量名，非空时优先于 app_key
-	Lang              string        `yaml:"lang"`                // 语言，如 zh_CN
-	UIDSource         string        `yaml:"uid_source"`          // iData 查询标识取自哪个本地字段: unique_id | employee_id | email
-	SystemPersonType  string        `yaml:"system_person_type"`  // 请求过滤参数，如 "1"
-	FormalTypeValues  []string      `yaml:"formal_type_values"`  // 响应 system_person_type 白名单（为空时不限制）
-	FormalType2Values []string      `yaml:"formal_type2_values"` // 响应 system_person_type2 白名单（为空时不限制）
-	PageSize          int           `yaml:"page_size"`
-	CurPage           int           `yaml:"cur_page"`
-	ConnectTimeout    time.Duration `yaml:"connect_timeout"` // 建立连接超时，默认 5s
-	ReadTimeout       time.Duration `yaml:"read_timeout"`    // 响应读取超时，默认 30s
+	Enabled             bool          `yaml:"enabled"`               // 是否启用 iData 部门自动同步
+	SyncOnLogin         *bool         `yaml:"sync_on_login"`         // 登录时是否触发同步（默认 nil 等效 true）
+	BaseURL             string        `yaml:"base_url"`              // APIG 网关基地址，如 https://apig.hieds.net/api/
+	PersonInfoPath      string        `yaml:"person_info_path"`      // 人员信息接口路径，含 {projectId} 占位符
+	ProjectID           string        `yaml:"project_id"`            // APIG 项目 ID (X-HW-ID)
+	TenantID            string        `yaml:"tenant_id"`             // 租户 ID (tenant_id)
+	AppID               string        `yaml:"app_id"`                // 应用 ID（预留，当前接口未使用）
+	AppKey              string        `yaml:"app_key"`               // 接口授权 Key (X-HW-APPKEY)，敏感信息建议用 app_key_env 注入
+	AppKeyEnv           string        `yaml:"app_key_env"`           // 存放 AppKey 的环境变量名，非空时优先于 app_key
+	Lang                string        `yaml:"lang"`                  // 语言，如 zh_CN
+	UIDSource           string        `yaml:"uid_source"`            // iData 查询标识取自哪个本地字段: unique_id | employee_id | email
+	SystemPersonType    string        `yaml:"system_person_type"`    // 请求过滤参数，如 "1"
+	FormalTypeValues    []string      `yaml:"formal_type_values"`    // 响应 system_person_type 白名单（为空时不限制）
+	FormalType2Values   []string      `yaml:"formal_type2_values"`   // 响应 system_person_type2 白名单（为空时不限制）
+	ExcludeStatusValues []string      `yaml:"exclude_status_values"` // 响应 person_status 排除名单（P0-V1 已核实默认空）
+	PageSize            int           `yaml:"page_size"`
+	CurPage             int           `yaml:"cur_page"`
+	ConnectTimeout      time.Duration `yaml:"connect_timeout"`     // 建立连接超时，默认 5s
+	ReadTimeout         time.Duration `yaml:"read_timeout"`        // 响应读取超时，默认 30s
+	SyncWaitTimeout     time.Duration `yaml:"sync_wait_timeout"`   // 登录回调同步等待上限，默认 1500ms
+	ResolveLeader       *bool         `yaml:"resolve_leader"`      // 是否按 org_manager_number 自动覆盖部门负责人（默认 nil 等效 true）
+	AutoReassignRepos   bool          `yaml:"auto_reassign_repos"` // 登录同步后是否自动补救同名空部门仓库（默认 false）
+}
+
+// ShouldSyncOnLogin 返回是否在登录时触发同步（默认 nil 等效 true）。
+func (o OrgAuthConfig) ShouldSyncOnLogin() bool {
+	return o.SyncOnLogin == nil || *o.SyncOnLogin
+}
+
+// ShouldResolveLeader 返回是否按 org_manager_number 自动覆盖部门负责人（默认 nil 等效 true）。
+func (o OrgAuthConfig) ShouldResolveLeader() bool {
+	return o.ResolveLeader == nil || *o.ResolveLeader
+}
+
+// EffectiveSyncWaitTimeout 返回登录回调同步等待上限，默认 1500ms。
+func (o OrgAuthConfig) EffectiveSyncWaitTimeout() time.Duration {
+	if o.SyncWaitTimeout <= 0 {
+		return 1500 * time.Millisecond
+	}
+	return o.SyncWaitTimeout
 }
 
 // ResolveAppKey 返回实际生效的 AppKey：优先取环境变量，其次取配置明文。
@@ -187,6 +209,9 @@ func applyDefaults() {
 		}
 		if orgCfg.ReadTimeout <= 0 {
 			orgCfg.ReadTimeout = 30 * time.Second
+		}
+		if orgCfg.SyncWaitTimeout <= 0 {
+			orgCfg.SyncWaitTimeout = 1500 * time.Millisecond
 		}
 	}
 

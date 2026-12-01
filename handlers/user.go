@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,12 +16,14 @@ import (
 	"code-bench/database"
 	"code-bench/models"
 	commonAudit "code-common/backend/audit"
+	"code-common/backend/depttree"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 	"gorm.io/datatypes"
+	"gorm.io/gorm"
 )
 
 func GetUsers(c *gin.Context) {
@@ -41,14 +44,33 @@ func GetUsers(c *gin.Context) {
 	query := database.DB.Model(&models.User{})
 
 	if search != "" {
+		like := "%" + search + "%"
 		query = query.Joins("LEFT JOIN departments ON users.department_id = departments.id").
-			Where("users.name LIKE ? OR users.email LIKE ? OR users.employee_id LIKE ? OR departments.name LIKE ?", "%"+search+"%", "%"+search+"%", "%"+search+"%", "%"+search+"%")
+			Where("users.name LIKE ? OR users.email LIKE ? OR users.employee_id LIKE ? OR departments.name LIKE ? OR departments.dept_path LIKE ? OR users.dept_path LIKE ?",
+				like, like, like, like, like, like)
 	}
 
-	deptIDStr := c.Query("department_id")
+	deptIDStr := strings.TrimSpace(c.Query("department_id"))
 	if deptIDStr != "" {
-		if deptID, err := strconv.Atoi(deptIDStr); err == nil && deptID > 0 {
-			query = query.Where("users.department_id = ?", deptID)
+		if deptIDStr == "0" || strings.EqualFold(deptIDStr, "unassigned") {
+			query = query.Where("users.department_id IS NULL")
+		} else if deptID, err := strconv.Atoi(deptIDStr); err == nil && deptID > 0 {
+			subIDs, subErr := depttree.ResolveSubtreeIDs(database.DB, uint(deptID))
+			if subErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to resolve department subtree"})
+				return
+			}
+			if len(subIDs) == 0 {
+				c.JSON(http.StatusOK, gin.H{
+					"items":      []models.User{},
+					"total":      0,
+					"page":       page,
+					"pageSize":   pageSize,
+					"totalPages": 0,
+				})
+				return
+			}
+			query = query.Where("users.department_id IN ?", subIDs)
 		}
 	}
 
@@ -133,6 +155,12 @@ func CreateUser(c *gin.Context) {
 		return
 	}
 
+	var dept models.Department
+	if err := database.DB.First(&dept, *req.DepartmentID).Error; err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "选择的归属部门不存在"})
+		return
+	}
+
 	cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
 	if _, err := mail.ParseAddress(cleanEmail); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Login email must be a valid email address"})
@@ -165,6 +193,8 @@ func CreateUser(c *gin.Context) {
 		UniqueID:     uniqueID,
 		EmployeeType: strings.TrimSpace(req.EmployeeType),
 		DepartmentID: req.DepartmentID,
+		IDPath:       dept.IDPath,
+		DeptPath:     deptDisplayPath(&dept),
 		RegMethod:    "local",
 		IsActive:     true,
 		Roles:        rolesJSON,
@@ -283,8 +313,15 @@ func UpdateUser(c *gin.Context) {
 	if req.EmployeeType != "" {
 		user.EmployeeType = strings.TrimSpace(req.EmployeeType)
 	}
-	if req.DepartmentID != nil {
+	if req.DepartmentID != nil && *req.DepartmentID > 0 {
+		var targetDept models.Department
+		if err := database.DB.First(&targetDept, *req.DepartmentID).Error; err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "目标归属部门不存在"})
+			return
+		}
 		user.DepartmentID = req.DepartmentID
+		user.IDPath = targetDept.IDPath
+		user.DeptPath = deptDisplayPath(&targetDept)
 	}
 
 	if err := database.DB.Save(&user).Error; err != nil {
@@ -405,9 +442,9 @@ func ExportUsers(c *gin.Context) {
 
 	writer.Write([]string{"工号", "姓名", "部门", "邮箱", "激活状态", "注册方式", "角色", "创建时间"})
 	for _, u := range users {
-		deptName := ""
-		if u.Department != nil {
-			deptName = u.Department.Name
+		deptName := strings.TrimSpace(u.DeptPath)
+		if deptName == "" && u.Department != nil {
+			deptName = deptDisplayPath(u.Department)
 		}
 		status := "禁用"
 		if u.IsActive {
@@ -514,17 +551,32 @@ func ImportUsers(c *gin.Context) {
 		}
 
 		var deptID *uint
+		var deptIDPath, deptFullPath string
 		if deptName != "" {
-			var dept models.Department
-			if err := database.DB.Where("name = ?", deptName).First(&dept).Error; err != nil {
-				dept = models.Department{
-					Name: deptName,
+			matched, resolveErr := resolveDepartmentByNameOrPath(database.DB, deptName)
+			if resolveErr != nil {
+				if errors.Is(resolveErr, ErrAmbiguousDepartment) {
+					// 存在同名歧义时拒绝模糊归属
+					continue
 				}
-				if err := database.DB.Create(&dept).Error; err == nil {
-					deptID = &dept.ID
+				if errors.Is(resolveErr, gorm.ErrRecordNotFound) {
+					var created *models.Department
+					if txErr := database.DB.Transaction(func(tx *gorm.DB) error {
+						var cErr error
+						created, cErr = ensureDepartmentPathTx(tx, deptName, nil)
+						return cErr
+					}); txErr == nil && created != nil {
+						idCopy := created.ID
+						deptID = &idCopy
+						deptIDPath = created.IDPath
+						deptFullPath = deptDisplayPath(created)
+					}
 				}
-			} else {
-				deptID = &dept.ID
+			} else if matched != nil {
+				idCopy := matched.ID
+				deptID = &idCopy
+				deptIDPath = matched.IDPath
+				deptFullPath = deptDisplayPath(matched)
 			}
 		}
 
@@ -538,6 +590,8 @@ func ImportUsers(c *gin.Context) {
 				RegMethod:    "imported",
 				IsActive:     false,
 				DepartmentID: deptID,
+				IDPath:       deptIDPath,
+				DeptPath:     deptFullPath,
 			}
 			if err := database.DB.Create(&user).Error; err == nil {
 				successCount++
@@ -549,6 +603,8 @@ func ImportUsers(c *gin.Context) {
 			}
 			if deptID != nil {
 				user.DepartmentID = deptID
+				user.IDPath = deptIDPath
+				user.DeptPath = deptFullPath
 			}
 			if err := database.DB.Save(&user).Error; err == nil {
 				successCount++

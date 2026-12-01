@@ -390,6 +390,28 @@ def normalize_repo_key(url_or_path: str) -> str:
     return s.strip("/").lower()
 
 
+def resolve_default_department_id(dept_list: List[Dict[str, Any]], default_dept: str) -> Optional[int]:
+    """按 dept_code -> dept_path -> 唯一 name 解析默认部门 ID；未指定时不回退 dept_list[0]，多义或未命中抛 ValueError。"""
+    target = (default_dept or "").strip()
+    if not target:
+        return None
+
+    for d in dept_list:
+        if d.get("dept_code") and str(d.get("dept_code")).strip() == target:
+            return d.get("id")
+
+    for d in dept_list:
+        if d.get("dept_path") and str(d.get("dept_path")).strip() == target:
+            return d.get("id")
+
+    name_matches = [d for d in dept_list if str(d.get("name") or "").strip() == target]
+    if len(name_matches) == 1:
+        return name_matches[0].get("id")
+    if len(name_matches) > 1:
+        raise ValueError(f"--default-dept {target!r} 匹配到多个同名部门，请改用完整 dept_path 或 dept_code 消歧")
+    raise ValueError(f"--default-dept {target!r} 在系统中不存在")
+
+
 def run_import(
     file_path: str,
     base_url: str,
@@ -425,13 +447,7 @@ def run_import(
     if apply:
         depts = client.request("GET", "/api/departments") or []
         dept_list = depts if isinstance(depts, list) else (depts.get("items") or [])
-        if default_dept:
-            for d in dept_list:
-                if d.get("name") == default_dept:
-                    default_dept_id = d.get("id")
-                    break
-        if default_dept_id is None and dept_list:
-            default_dept_id = dept_list[0].get("id")
+        default_dept_id = resolve_default_department_id(dept_list, default_dept)
 
         users_resp = client.request("GET", "/api/users?pageSize=10000") or {}
         user_list = users_resp if isinstance(users_resp, list) else (users_resp.get("items") or [])

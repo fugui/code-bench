@@ -20,6 +20,7 @@ import (
 	"code-bench/database"
 	"code-bench/models"
 	commonAudit "code-common/backend/audit"
+	"code-common/backend/depttree"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -397,8 +398,30 @@ func GetRepos(c *gin.Context) {
 
 	query := database.DB.Model(&models.Repository{})
 
+	deptID = strings.TrimSpace(deptID)
 	if deptID != "" {
-		query = query.Where("repositories.department_id = ?", deptID)
+		if deptID == "0" || strings.EqualFold(deptID, "unassigned") {
+			query = query.Where("repositories.department_id IS NULL")
+		} else if parsedDeptID, err := strconv.Atoi(deptID); err == nil && parsedDeptID > 0 {
+			subIDs, subErr := depttree.ResolveSubtreeIDs(database.DB, uint(parsedDeptID))
+			if subErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to resolve department subtree"})
+				return
+			}
+			if len(subIDs) == 0 {
+				c.JSON(http.StatusOK, gin.H{
+					"items":      []models.Repository{},
+					"total":      0,
+					"page":       page,
+					"pageSize":   pageSize,
+					"totalPages": 0,
+				})
+				return
+			}
+			query = query.Where("repositories.department_id IN ?", subIDs)
+		} else {
+			query = query.Where("repositories.department_id = ?", deptID)
+		}
 	}
 	if subsystemID != "" {
 		query = query.Where("repositories.subsystem_id = ?", subsystemID)
@@ -870,8 +893,8 @@ func ExportRepos(c *gin.Context) {
 	writer.Write([]string{"ID", "代码仓名称", "Repo URL", "归属部门", "负责人ID", "负责人姓名", "分支", "归属产品", "服务组", "创建时间"})
 	for _, r := range repos {
 		deptName := ""
-		if r.Department != nil && r.Department.Name != "" {
-			deptName = r.Department.Name
+		if r.Department != nil {
+			deptName = deptDisplayPath(r.Department)
 		}
 		ownerIDStr := ""
 		ownerName := ""
@@ -1060,10 +1083,15 @@ func ImportRepos(c *gin.Context) {
 		var dept models.Department
 		deptFound := false
 
-		// 1. 如果 CSV 中指定了部门名称，优先在系统现有部门中查找
+		// 1. 如果 CSV 中指定了部门路径或名称，优先在系统现有部门中消歧查找
 		if departmentName != "" {
-			if err := database.DB.Where("name = ?", departmentName).First(&dept).Error; err == nil {
+			matched, resolveErr := resolveDepartmentByNameOrPath(database.DB, departmentName)
+			if resolveErr == nil && matched != nil {
+				dept = *matched
 				deptFound = true
+			} else if errors.Is(resolveErr, ErrAmbiguousDepartment) {
+				log.Printf("Line %d: Department %q is ambiguous across hierarchy, please use full dept_path. Row skipped.", lineNum+2, departmentName)
+				continue
 			} else {
 				log.Printf("Line %d: Department %q not found in system, falling back to owner %s's department", lineNum+2, departmentName, ownerName)
 			}

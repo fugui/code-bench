@@ -153,6 +153,7 @@ func main() {
 					adminUsers.DELETE("/:id", handlers.DeleteUser)
 					adminUsers.POST("/import", handlers.ImportUsers)
 					adminUsers.GET("/export", handlers.ExportUsers)
+					adminUsers.POST("/:id/sync-department", handlers.SyncUserDepartment)
 				}
 
 				// Repository APIs

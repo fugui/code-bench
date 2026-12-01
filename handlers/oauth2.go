@@ -30,10 +30,14 @@ func init() {
 
 func GetAuthConfig(c *gin.Context) {
 	authCfg := models.AppConfig.Auth
+	deptAPIURL := authCfg.OAuth2.DeptAPIURL
+	if authCfg.OrgAuth.Enabled {
+		deptAPIURL = ""
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"oauth2_enabled":         authCfg.OAuth2.Enabled,
 		"password_login_enabled": authCfg.PasswordLoginEnabled,
-		"dept_api_url":           authCfg.OAuth2.DeptAPIURL,
+		"dept_api_url":           deptAPIURL,
 	})
 }
 
@@ -270,16 +274,16 @@ func OAuth2Callback(c *gin.Context) {
 		return
 	}
 
-	// SSO 登录成功后异步同步 iData 部门信息（不阻塞登录，失败仅记录日志与审计）
+	// SSO 登录成功后短超时同步等待 iData 部门信息（超时自动转后台 goroutine，绝不阻塞登录）
 	userID := user.ID
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[OrgAuth] department sync panic recovered: %v", r)
-			}
-		}()
-		syncDepartmentFromOrgAuth(userID, employeeID, uniqueID, email)
-	}()
+	if models.AppConfig.Auth.OrgAuth.Enabled && models.AppConfig.Auth.OrgAuth.ShouldSyncOnLogin() {
+		_ = syncDepartmentWithWait(models.AppConfig.Auth.OrgAuth.EffectiveSyncWaitTimeout(), func() {
+			syncDepartmentFromOrgAuth(userID, employeeID, uniqueID, email)
+		})
+	}
+	if err := database.DB.Preload("Department").First(&user, user.ID).Error; err != nil {
+		log.Printf("[OAuth2] reload user %d after sync notice: %v", user.ID, err)
+	}
 
 	now := time.Now()
 	clientIP := c.ClientIP()

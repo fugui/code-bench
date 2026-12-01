@@ -283,6 +283,28 @@ class ImportArchinfoTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_resolve_default_department_id_disambiguation(self) -> None:
+        depts = [
+            {"id": 1, "name": "公司", "dept_code": "D1", "dept_path": "公司"},
+            {"id": 2, "name": "软件系统组", "dept_code": "D201", "dept_path": "公司/一部/软件系统组"},
+            {"id": 3, "name": "软件系统组", "dept_code": "D301", "dept_path": "公司/二部/软件系统组"},
+            {"id": 4, "name": "独立测试部", "dept_code": "", "dept_path": "公司/独立测试部"},
+        ]
+        # 未指定时严禁回落 dept_list[0]
+        self.assertIsNone(import_archinfo.resolve_default_department_id(depts, ""))
+        # dept_code 精确命中
+        self.assertEqual(import_archinfo.resolve_default_department_id(depts, "D301"), 3)
+        # dept_path 精确命中
+        self.assertEqual(import_archinfo.resolve_default_department_id(depts, "公司/一部/软件系统组"), 2)
+        # 唯一 name 命中
+        self.assertEqual(import_archinfo.resolve_default_department_id(depts, "独立测试部"), 4)
+        # 同名歧义抛错
+        with self.assertRaises(ValueError):
+            import_archinfo.resolve_default_department_id(depts, "软件系统组")
+        # 不存在抛错
+        with self.assertRaises(ValueError):
+            import_archinfo.resolve_default_department_id(depts, "未知部门")
+
 
 if __name__ == "__main__":
     unittest.main()
