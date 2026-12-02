@@ -78,12 +78,12 @@ CREATE INDEX IF NOT EXISTS idx_architecture_elements_repo_id
 - [x] **M1-5**：编写 `code-bench` 后端单测并验证 `code-common` 与 `code-bench` 的 `make test && make lint && make build` 全绿。
 
 ### Milestone 2：`code-pipeline` 唯一修订入口、内部同步客户端与增量推送
-- [ ] **M2-1**：升级 `code-pipeline/models/models.go`（`ManagedRepository` 5 字段、`ManagedRepoApproval.SyncToBench`）与 `models/config.go`（`BenchSyncConfig`）及 `config.yaml.example`。
-- [ ] **M2-2**：实现 `code-pipeline/services/bench_sync_client.go`（透传用户 Token / 签发 2 分钟内部服务 JWT 双模鉴权、超时与指数退避重试、`base_url` 为空优雅降级）。
-- [ ] **M2-3**：实现 `PATCH /api/managed-repos/:id`、`PATCH /api/managed-repos/batch`、`POST /api/managed-repos/onboard-bench`、`POST /api/managed-repos/offboard-bench`、`POST /api/managed-repos/:id/retry-sync`。
-- [ ] **M2-4**：改造 `ApproveManagedApproval`（建仓审批默认联动同步 Bench）与 `services/group_sync_queue.go`（`syncSingleGroupDirect` 增量感知改名/URL/归档/分组变化及历史 `failed` 记录后自动批次推送）。
-- [ ] **M2-5**：实现 `GET /api/managed-repos/linkage-summary`（批量 `IN` 查询 `repositories` 与 `architecture_elements`，前置 `HasTable` 防御）。
-- [ ] **M2-6**：使用 `httptest.Server` 模拟 `code-bench` 编写 `code-pipeline` 全套单测，验证 `make test && make lint && make build` 全绿。
+- [x] **M2-1**：升级 `code-pipeline/models/models.go`（`ManagedRepository` 5 字段、`ManagedRepoApproval.SyncToBench`）与 `models/config.go`（`BenchSyncConfig`）及 `config.yaml.example`。
+- [x] **M2-2**：实现 `code-pipeline/services/bench_sync_client.go`（透传用户 Token / 签发 2 分钟内部服务 JWT 双模鉴权、超时与指数退避重试、`base_url` 为空优雅降级）。
+- [x] **M2-3**：实现 `PATCH /api/managed-repos/:id`、`PATCH /api/managed-repos/batch`、`POST /api/managed-repos/onboard-bench`、`POST /api/managed-repos/offboard-bench`、`POST /api/managed-repos/:id/retry-sync`。
+- [x] **M2-4**：改造 `ApproveManagedApproval`（建仓审批默认联动同步 Bench）与 `services/group_sync_queue.go`（`syncSingleGroupDirect` 增量感知改名/URL/归档/分组变化及历史 `failed` 记录后自动批次推送）。
+- [x] **M2-5**：实现 `GET /api/managed-repos/linkage-summary`（批量 `IN` 查询 `repositories` 与 `architecture_elements`，前置 `HasTable` 防御）。
+- [x] **M2-6**：使用 `httptest.Server` 模拟 `code-bench` 编写 `code-pipeline` 全套单测，验证 `make test && make lint && make build` 全绿。
 
 ### Milestone 3：存量数据基线回迁工具（M-0）与生产演练验证
 - [ ] **M3-1**：编写 `code-bench/internal/repomigrate/` 与 `code-bench/scripts/migrate_repo_baseline.go`，实现 `--mode=precheck`、`--mode=execute`、`--mode=rollback` 三模式及 3 份 CSV + `snapshot.json` 产物落盘。
