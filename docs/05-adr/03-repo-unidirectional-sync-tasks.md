@@ -86,9 +86,9 @@ CREATE INDEX IF NOT EXISTS idx_architecture_elements_repo_id
 - [x] **M2-6**：使用 `httptest.Server` 模拟 `code-bench` 编写 `code-pipeline` 全套单测，验证 `make test && make lint && make build` 全绿。
 
 ### Milestone 3：存量数据基线回迁工具（M-0）与生产演练验证
-- [ ] **M3-1**：编写 `code-bench/internal/repomigrate/` 与 `code-bench/scripts/migrate_repo_baseline.go`，实现 `--mode=precheck`、`--mode=execute`、`--mode=rollback` 三模式及 3 份 CSV + `snapshot.json` 产物落盘。
-- [ ] **M3-2**：在 PostgreSQL 隔离库（`testdb.SetupIsolatedDB(t)`）编写端到端测试：覆盖 `project_id` 精确匹配、URL 路径兜底匹配、字段冲突优先策略（默认 `repositories` 优先 vs `--prefer=managed`）、孤立仓保留为 `manual`、索引创建及 `rollback` 事务还原。
-- [ ] **M3-3**：执行 `code-bench` `make test && make lint && make build` 验证全绿。
+- [x] **M3-1**：编写 `code-bench/internal/repomigrate/` 与 `code-bench/scripts/migrate_repo_baseline.go`，实现 `--mode=precheck`、`--mode=execute`、`--mode=rollback` 三模式及 3 份 CSV + `snapshot.json` 产物落盘。
+- [x] **M3-2**：在 PostgreSQL 隔离库（`testdb.SetupIsolatedDB(t)`）编写端到端测试：覆盖 `project_id` 精确匹配、URL 路径兜底匹配、字段冲突优先策略（默认 `repositories` 优先 vs `--prefer=managed`）、孤立仓保留为 `manual`、索引创建及 `rollback` 事务还原。
+- [x] **M3-3**：执行 `code-bench` `make test && make lint && make build` 验证全绿。
 
 ### Milestone 4：`code-bench` 权限收口与超管兜底机制
 - [ ] **M4-1**：在 `code-bench/main.go` 收口 `/api/repos` 写路由（`POST`/`PATCH`/`DELETE`/`POST /import`）为 `RequireAdmin()`（仅 `super_admin`），为 `/api/arch-elements` 写路由增加 `RequireAdmin(RoleBenchAdmin)`。
