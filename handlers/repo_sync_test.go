@@ -1,0 +1,658 @@
+package handlers
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"code-bench/models"
+	commonAudit "code-common/backend/audit"
+	commonAuth "code-common/backend/auth"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/datatypes"
+)
+
+func buildRepoSyncRouter(jwtSecret string, dbOnly bool) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	api := r.Group("/api")
+	api.Use(commonAuth.AuthMiddleware(commonAuth.AuthConfig{
+		JWTSecretGetter: func() string { return jwtSecret },
+	}))
+	{
+		api.GET("/repos", GetRepos)
+		syncGroup := api.Group("/repos")
+		syncGroup.Use(commonAuth.RequireAdmin(commonAuth.RoleBenchAdmin, commonAuth.RolePipelineAdmin))
+		{
+			syncGroup.POST("/sync-from-managed", SyncReposFromManaged)
+			syncGroup.POST("/deactivate-from-managed", DeactivateReposFromManaged)
+		}
+	}
+	_ = dbOnly
+	return r
+}
+
+func makeTestJWT(t *testing.T, secret string, userID uint, roles []string) string {
+	t.Helper()
+	tok, err := commonAuth.GenerateToken(userID, "user"+strconv.Itoa(int(userID)), "u"+strconv.Itoa(int(userID))+"@example.com", "测试用户", false, roles, secret, time.Hour)
+	if err != nil {
+		t.Fatalf("failed to generate jwt: %v", err)
+	}
+	return tok
+}
+
+func TestSyncReposFromManaged_UpsertAndStableID(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	dept := models.Department{Name: "研发中心"}
+	if err := db.Create(&dept).Error; err != nil {
+		t.Fatalf("create dept: %v", err)
+	}
+	deptID := dept.ID
+	owner := models.User{
+		EmployeeID:   "E1001",
+		Username:     "zhangsan",
+		Email:        "zhangsan@example.com",
+		Name:         "张三",
+		DepartmentID: &deptID,
+		IsActive:     true,
+	}
+	if err := db.Create(&owner).Error; err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+
+	prodID := uint(100)
+	sub2 := models.ArchitectureElement{
+		Identifier: "SUB_TWO",
+		NameCn:     "子系统二",
+		NameEn:     "Subsystem Two",
+		Type:       models.ArchTypeSubsystem,
+		ParentID:   &prodID,
+	}
+	if err := db.Create(&sub2).Error; err != nil {
+		t.Fatalf("create sub2: %v", err)
+	}
+
+	secret := "test-secret-repo-sync"
+	r := buildRepoSyncRouter(secret, false)
+	token := makeTestJWT(t, secret, owner.ID, []string{commonAuth.RolePipelineAdmin})
+
+	// 1. 首次按 project_id 同步创建
+	sub1ID := uint(1)
+	payload1 := map[string]interface{}{
+		"items": []map[string]interface{}{
+			{
+				"project_id":         "2001",
+				"name":               "svc-alpha",
+				"url":                "git@example.com:tech/infra/svc-alpha.git",
+				"http_url":           "https://example.com/tech/infra/svc-alpha.git",
+				"branch":             "main",
+				"owner_id":           owner.ID,
+				"department_id":      dept.ID,
+				"subsystem_id":       sub1ID,
+				"related_members":    []string{"u1", "u2"},
+				"managed_group_path": "tech/infra",
+				"is_archived":        false,
+				"is_active":          true,
+			},
+		},
+	}
+	b1, _ := json.Marshal(payload1)
+	w1 := httptest.NewRecorder()
+	req1, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(b1))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(w1, req1)
+
+	if w1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d, body: %s", w1.Code, w1.Body.String())
+	}
+
+	var resp1 struct {
+		Results []struct {
+			ProjectID   string `json:"project_id"`
+			BenchRepoID uint   `json:"bench_repo_id"`
+			Action      string `json:"action"`
+			Error       string `json:"error"`
+		} `json:"results"`
+		Summary struct {
+			Created int `json:"created"`
+			Updated int `json:"updated"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("unmarshal resp1: %v", err)
+	}
+	if len(resp1.Results) != 1 || resp1.Results[0].Action != "created" || resp1.Results[0].BenchRepoID == 0 || resp1.Summary.Created != 1 {
+		t.Fatalf("unexpected resp1: %+v", resp1)
+	}
+
+	var createdRepo models.Repository
+	if err := db.First(&createdRepo, resp1.Results[0].BenchRepoID).Error; err != nil {
+		t.Fatalf("load created repo: %v", err)
+	}
+	if createdRepo.SourceType != "managed" || createdRepo.ManagedGroupPath != "tech/infra" || createdRepo.IsArchived || !createdRepo.IsActive || createdRepo.SourceSyncedAt == nil {
+		t.Fatalf("unexpected createdRepo metadata: %+v", createdRepo)
+	}
+	if createdRepo.ServiceGroup != "code-bench" {
+		t.Fatalf("expected ServiceGroup=code-bench, got %q", createdRepo.ServiceGroup)
+	}
+
+	// 2. 二次同 project_id 推送改名、改分组、改子系统并清空 related_members，校验 ID 不变
+	payload2 := map[string]interface{}{
+		"items": []map[string]interface{}{
+			{
+				"project_id":         "2001",
+				"name":               "svc-alpha-v2",
+				"url":                "git@example.com:tech/core/svc-alpha-v2.git",
+				"http_url":           "https://example.com/tech/core/svc-alpha-v2.git",
+				"branch":             "master",
+				"subsystem_id":       sub2.ID,
+				"related_members":    []string{},
+				"managed_group_path": "tech/core",
+				"is_archived":        false,
+				"is_active":          true,
+			},
+		},
+	}
+	b2, _ := json.Marshal(payload2)
+	w2 := httptest.NewRecorder()
+	req2, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(b2))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on update, got %d, body: %s", w2.Code, w2.Body.String())
+	}
+	var resp2 struct {
+		Results []struct {
+			BenchRepoID uint   `json:"bench_repo_id"`
+			Action      string `json:"action"`
+		} `json:"results"`
+		Summary struct {
+			Updated int `json:"updated"`
+		} `json:"summary"`
+	}
+	_ = json.Unmarshal(w2.Body.Bytes(), &resp2)
+	if resp2.Results[0].Action != "updated" || resp2.Results[0].BenchRepoID != createdRepo.ID || resp2.Summary.Updated != 1 {
+		t.Fatalf("expected stable ID %d with action=updated, got %+v", createdRepo.ID, resp2)
+	}
+
+	var updatedRepo models.Repository
+	if err := db.First(&updatedRepo, createdRepo.ID).Error; err != nil {
+		t.Fatalf("load updatedRepo: %v", err)
+	}
+	if updatedRepo.Name != "svc-alpha-v2" || updatedRepo.ManagedGroupPath != "tech/core" || updatedRepo.SubsystemID == nil || *updatedRepo.SubsystemID != sub2.ID || updatedRepo.ServiceGroup != "SUB_TWO" {
+		t.Fatalf("unexpected updatedRepo fields: %+v", updatedRepo)
+	}
+	if len(updatedRepo.RelatedMembers) != 0 && string(updatedRepo.RelatedMembers) != "null" && string(updatedRepo.RelatedMembers) != "[]" {
+		t.Fatalf("expected cleared related_members, got %s", string(updatedRepo.RelatedMembers))
+	}
+
+	// 3. 历史无 project_id 仓库按标准化 URL 路径命中并自动回填 project_id，且 ID 保持稳定
+	legacy := models.Repository{
+		Name:       "legacy-foo",
+		ProjectID:  "",
+		URL:        "ssh://git@example.com/legacy/foo.git",
+		OwnerID:    owner.ID,
+		Branch:     "master",
+		IsActive:   true,
+		SourceType: "manual",
+	}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatalf("create legacy repo: %v", err)
+	}
+
+	payload3 := map[string]interface{}{
+		"items": []map[string]interface{}{
+			{
+				"project_id":         "3001",
+				"name":               "legacy-foo",
+				"url":                "git@example.com:legacy/foo.git",
+				"http_url":           "https://example.com/legacy/foo",
+				"managed_group_path": "legacy",
+				"is_active":          true,
+			},
+		},
+	}
+	b3, _ := json.Marshal(payload3)
+	w3 := httptest.NewRecorder()
+	req3, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(b3))
+	req3.Header.Set("Content-Type", "application/json")
+	req3.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(w3, req3)
+
+	if w3.Code != http.StatusOK {
+		t.Fatalf("expected 200 on legacy match, got %d, body: %s", w3.Code, w3.Body.String())
+	}
+	var resp3 struct {
+		Results []struct {
+			BenchRepoID uint   `json:"bench_repo_id"`
+			Action      string `json:"action"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(w3.Body.Bytes(), &resp3)
+	if resp3.Results[0].Action != "updated" || resp3.Results[0].BenchRepoID != legacy.ID {
+		t.Fatalf("expected legacy repo %d updated, got %+v", legacy.ID, resp3)
+	}
+
+	var matchedLegacy models.Repository
+	db.First(&matchedLegacy, legacy.ID)
+	if matchedLegacy.ProjectID != "3001" || matchedLegacy.SourceType != "managed" {
+		t.Fatalf("expected legacy project_id=3001 and source_type=managed, got %+v", matchedLegacy)
+	}
+}
+
+func TestSyncReposFromManaged_ConflictAndArchiveAndValidation(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	owner := models.User{EmployeeID: "E2001", Username: "lisi", Email: "lisi@example.com", Name: "李四", IsActive: true}
+	db.Create(&owner)
+
+	existing := models.Repository{
+		Name:       "existing-name",
+		ProjectID:  "9001",
+		URL:        "git@example.com:a/existing-name.git",
+		HTTPURL:    "https://example.com/a/existing-name.git",
+		OwnerID:    owner.ID,
+		Branch:     "master",
+		IsActive:   true,
+		SourceType: "managed",
+	}
+	db.Create(&existing)
+
+	secret := "test-secret-conflict"
+	gin.SetMode(gin.TestMode)
+	var capturedModule, capturedAction string
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Next()
+		capturedModule = c.GetString(commonAudit.ContextAuditModule)
+		capturedAction = c.GetString(commonAudit.ContextAuditAction)
+	})
+	api := r.Group("/api")
+	api.Use(commonAuth.AuthMiddleware(commonAuth.AuthConfig{
+		JWTSecretGetter: func() string { return secret },
+	}))
+	api.POST("/repos/sync-from-managed", commonAuth.RequireAdmin(commonAuth.RoleBenchAdmin, commonAuth.RolePipelineAdmin), SyncReposFromManaged)
+
+	token := makeTestJWT(t, secret, owner.ID, []string{commonAuth.RoleBenchAdmin})
+
+	// 1. 空批次 & 超 200 条返回 400
+	wEmpty := httptest.NewRecorder()
+	reqEmpty, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewBufferString(`{"items":[]}`))
+	reqEmpty.Header.Set("Content-Type", "application/json")
+	reqEmpty.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(wEmpty, reqEmpty)
+	if wEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty items, got %d", wEmpty.Code)
+	}
+
+	tooMany := make([]map[string]interface{}, 201)
+	for i := range tooMany {
+		tooMany[i] = map[string]interface{}{"project_id": strconv.Itoa(10000 + i), "name": "n", "url": "git@example.com:g/n.git"}
+	}
+	bTooMany, _ := json.Marshal(map[string]interface{}{"items": tooMany})
+	wTooMany := httptest.NewRecorder()
+	reqTooMany, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(bTooMany))
+	reqTooMany.Header.Set("Content-Type", "application/json")
+	reqTooMany.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(wTooMany, reqTooMany)
+	if wTooMany.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >200 items, got %d", wTooMany.Code)
+	}
+
+	// 2. 混合批次：同名冲突 + 同路径不同 project_id 冲突 + 归档软停用 + 非法分支 + 正常创建
+	batch := map[string]interface{}{
+		"items": []map[string]interface{}{
+			{
+				"project_id": "9002",
+				"name":       "existing-name",
+				"url":        "git@example.com:b/other-path.git",
+			},
+			{
+				"project_id": "9003",
+				"name":       "new-name-same-path",
+				"url":        "https://example.com/a/existing-name.git",
+			},
+			{
+				"project_id":  "9001",
+				"name":        "existing-name",
+				"url":         "git@example.com:a/existing-name.git",
+				"is_archived": true,
+				"is_active":   true, // 归档应强制 is_active=false
+			},
+			{
+				"project_id": "9004",
+				"name":       "bad-branch-repo",
+				"url":        "git@example.com:c/bad-branch.git",
+				"branch":     "非法分支",
+			},
+			{
+				"project_id":   "9005",
+				"name":         "bad-subsys-repo",
+				"url":          "git@example.com:c/bad-subsys.git",
+				"subsystem_id": 999999,
+			},
+			{
+				"project_id": "9006",
+				"name":       "good-repo",
+				"url":        "git@example.com:c/good-repo.git",
+				"is_active":  true,
+			},
+		},
+	}
+	bBatch, _ := json.Marshal(batch)
+	wBatch := httptest.NewRecorder()
+	reqBatch, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(bBatch))
+	reqBatch.Header.Set("Content-Type", "application/json")
+	reqBatch.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(wBatch, reqBatch)
+
+	if wBatch.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d, body: %s", wBatch.Code, wBatch.Body.String())
+	}
+
+	var resp struct {
+		Results []struct {
+			ProjectID string `json:"project_id"`
+			Action    string `json:"action"`
+		} `json:"results"`
+		Summary struct {
+			Created  int `json:"created"`
+			Updated  int `json:"updated"`
+			Conflict int `json:"conflict"`
+			Error    int `json:"error"`
+		} `json:"summary"`
+	}
+	_ = json.Unmarshal(wBatch.Body.Bytes(), &resp)
+	if resp.Summary.Conflict != 2 || resp.Summary.Updated != 1 || resp.Summary.Error != 2 || resp.Summary.Created != 1 {
+		t.Fatalf("unexpected batch summary: %+v, results: %+v", resp.Summary, resp.Results)
+	}
+	if resp.Results[0].Action != "conflict" || resp.Results[1].Action != "conflict" || resp.Results[2].Action != "updated" ||
+		resp.Results[3].Action != "error" || resp.Results[4].Action != "error" || resp.Results[5].Action != "created" {
+		t.Fatalf("unexpected action breakdown: %+v", resp.Results)
+	}
+
+	var archivedRepo models.Repository
+	if err := db.First(&archivedRepo, existing.ID).Error; err != nil {
+		t.Fatalf("existing repo should still exist: %v", err)
+	}
+	if !archivedRepo.IsArchived || archivedRepo.IsActive {
+		t.Fatalf("expected archivedRepo IsArchived=true and IsActive=false, got %+v", archivedRepo)
+	}
+	if capturedModule != "repo" || capturedAction == "" {
+		t.Fatalf("expected audit context set on sync, got module=%q action=%q", capturedModule, capturedAction)
+	}
+}
+
+func TestSyncReposFromManaged_RBAC(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	secret := "test-secret-rbac"
+	r := buildRepoSyncRouter(secret, false)
+
+	cases := []struct {
+		name     string
+		roles    []string
+		wantCode int
+	}{
+		{"normal user denied", []string{}, http.StatusForbidden},
+		{"shield_admin denied", []string{commonAuth.RoleShieldAdmin}, http.StatusForbidden},
+		{"pipeline_admin allowed", []string{commonAuth.RolePipelineAdmin}, http.StatusOK},
+		{"bench_admin allowed", []string{commonAuth.RoleBenchAdmin}, http.StatusOK},
+		{"super_admin allowed", []string{commonAuth.RoleSuperAdmin}, http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := makeTestJWT(t, secret, 1, tc.roles)
+
+			b1, _ := json.Marshal(map[string]interface{}{
+				"items": []map[string]interface{}{
+					{"project_id": "7701", "name": "rbac-repo", "url": "git@example.com:r/rbac-repo.git"},
+				},
+			})
+			w1 := httptest.NewRecorder()
+			req1, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(b1))
+			req1.Header.Set("Content-Type", "application/json")
+			req1.Header.Set("Authorization", "Bearer "+tok)
+			r.ServeHTTP(w1, req1)
+			if w1.Code != tc.wantCode {
+				t.Fatalf("sync-from-managed %s: expected %d, got %d (%s)", tc.name, tc.wantCode, w1.Code, w1.Body.String())
+			}
+
+			b2, _ := json.Marshal(map[string]interface{}{
+				"project_ids": []string{"7701"},
+			})
+			w2 := httptest.NewRecorder()
+			req2, _ := http.NewRequest("POST", "/api/repos/deactivate-from-managed", bytes.NewReader(b2))
+			req2.Header.Set("Content-Type", "application/json")
+			req2.Header.Set("Authorization", "Bearer "+tok)
+			r.ServeHTTP(w2, req2)
+			if w2.Code != tc.wantCode {
+				t.Fatalf("deactivate-from-managed %s: expected %d, got %d (%s)", tc.name, tc.wantCode, w2.Code, w2.Body.String())
+			}
+		})
+	}
+}
+
+func TestDeactivateReposFromManaged_WithArchCount(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	owner := models.User{EmployeeID: "E3001", Username: "wangwu", Email: "wangwu@example.com", Name: "王五", IsActive: true}
+	db.Create(&owner)
+
+	repo := models.Repository{
+		Name:       "deact-repo",
+		ProjectID:  "4001",
+		URL:        "git@example.com:d/deact-repo.git",
+		OwnerID:    owner.ID,
+		Branch:     "master",
+		IsActive:   true,
+		SourceType: "managed",
+	}
+	db.Create(&repo)
+
+	subID := uint(1)
+	repoID := repo.ID
+	grp := models.ArchitectureElement{
+		Identifier: "GRP_DEACT",
+		NameCn:     "停用测试组",
+		NameEn:     "Deact Group",
+		Type:       models.ArchTypeGroup,
+		ParentID:   &subID,
+		RepoID:     &repoID,
+	}
+	db.Create(&grp)
+	grpID := grp.ID
+	mod := models.ArchitectureElement{
+		Identifier: "MOD_DEACT",
+		NameCn:     "停用测试模块",
+		NameEn:     "Deact Mod",
+		Type:       models.ArchTypeModule,
+		ParentID:   &grpID,
+		RepoID:     &repoID,
+	}
+	db.Create(&mod)
+
+	secret := "test-secret-deact"
+	r := buildRepoSyncRouter(secret, false)
+	token := makeTestJWT(t, secret, owner.ID, []string{commonAuth.RolePipelineAdmin})
+
+	b, _ := json.Marshal(map[string]interface{}{
+		"project_ids": []string{"4001", "99999"},
+		"reason":      "offboard from hub",
+	})
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("POST", "/api/repos/deactivate-from-managed", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		Results []struct {
+			ProjectID         string `json:"project_id"`
+			BenchRepoID       uint   `json:"bench_repo_id"`
+			AffectedArchCount int64  `json:"affected_arch_count"`
+			Action            string `json:"action"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if len(resp.Results) != 2 {
+		t.Fatalf("expected 2 results, got %+v", resp.Results)
+	}
+	if resp.Results[0].Action != "deactivated" || resp.Results[0].BenchRepoID != repo.ID || resp.Results[0].AffectedArchCount != 2 {
+		t.Fatalf("unexpected first result: %+v", resp.Results[0])
+	}
+	if resp.Results[1].Action != "not_found" {
+		t.Fatalf("expected second result not_found, got %+v", resp.Results[1])
+	}
+
+	var reloaded models.Repository
+	if err := db.First(&reloaded, repo.ID).Error; err != nil {
+		t.Fatalf("repo should not be deleted: %v", err)
+	}
+	if reloaded.IsActive || reloaded.SourceSyncedAt == nil {
+		t.Fatalf("expected IsActive=false and SourceSyncedAt set, got %+v", reloaded)
+	}
+}
+
+func TestGetRepos_SyncFiltersAndArchModules(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	owner := models.User{EmployeeID: "E4001", Username: "zhaoliu", Email: "zhaoliu@example.com", Name: "赵六", IsActive: true}
+	db.Create(&owner)
+
+	r1 := models.Repository{
+		Name:             "repo-with-arch",
+		ProjectID:        "5001",
+		URL:              "git@example.com:g/repo1.git",
+		OwnerID:          owner.ID,
+		Branch:           "master",
+		IsActive:         true,
+		SourceType:       "managed",
+		ManagedGroupPath: "tech/infra",
+		IsArchived:       false,
+		RelatedMembers:   datatypes.JSON([]byte(`["u1"]`)),
+	}
+	r2 := models.Repository{
+		Name:       "repo-manual-archived",
+		ProjectID:  "",
+		URL:        "git@example.com:g/repo2.git",
+		OwnerID:    owner.ID,
+		Branch:     "master",
+		IsActive:   false,
+		SourceType: "manual",
+		IsArchived: true,
+	}
+	db.Create(&r1)
+	db.Create(&r2)
+
+	subID := uint(1)
+	r1ID := r1.ID
+	grp := models.ArchitectureElement{
+		Identifier: "GRP_NET",
+		NameCn:     "网络组",
+		NameEn:     "Network",
+		Type:       models.ArchTypeGroup,
+		ParentID:   &subID,
+	}
+	db.Create(&grp)
+	grpID := grp.ID
+	mod := models.ArchitectureElement{
+		Identifier:   "MOD_RPC",
+		NameCn:       "RPC通信",
+		NameEn:       "RPC",
+		Type:         models.ArchTypeModule,
+		ParentID:     &grpID,
+		RepoID:       &r1ID,
+		Subdirectory: "pkg/rpc",
+		BuildDir:     "pkg/rpc",
+		FDCode:       "FD0102",
+	}
+	db.Create(&mod)
+
+	secret := "test-secret-list"
+	r := buildRepoSyncRouter(secret, false)
+	token := makeTestJWT(t, secret, owner.ID, []string{})
+
+	queryRepos := func(qs string) ([]models.Repository, int64) {
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest("GET", "/api/repos?"+qs, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/repos?%s failed: %d %s", qs, w.Code, w.Body.String())
+		}
+		var out struct {
+			Items []models.Repository `json:"items"`
+			Total int64               `json:"total"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return out.Items, out.Total
+	}
+
+	itemsByID, totalByID := queryRepos("repo_id=" + strconv.Itoa(int(r1.ID)))
+	if totalByID != 1 || len(itemsByID) != 1 || itemsByID[0].ID != r1.ID {
+		t.Fatalf("expected only r1 by repo_id, got %+v", itemsByID)
+	}
+	if itemsByID[0].ArchModuleCount != 1 || len(itemsByID[0].ArchModules) != 1 {
+		t.Fatalf("expected 1 arch module attached to r1, got %+v", itemsByID[0].ArchModules)
+	}
+	if itemsByID[0].ArchModules[0].Subdirectory != "pkg/rpc" || itemsByID[0].ArchModules[0].FullPath != "产品 A / 代码度量 / 网络组 / RPC通信" {
+		t.Fatalf("unexpected arch module metadata: %+v", itemsByID[0].ArchModules[0])
+	}
+
+	itemsByProj, totalByProj := queryRepos("project_id=5001")
+	if totalByProj != 1 || itemsByProj[0].Name != "repo-with-arch" {
+		t.Fatalf("expected r1 by project_id=5001, got %+v", itemsByProj)
+	}
+
+	itemsManaged, totalManaged := queryRepos("source_type=managed")
+	if totalManaged != 1 || itemsManaged[0].Name != "repo-with-arch" {
+		t.Fatalf("expected r1 by source_type=managed, got %+v", itemsManaged)
+	}
+
+	itemsArch, totalArch := queryRepos("is_archived=true")
+	if totalArch != 1 || itemsArch[0].Name != "repo-manual-archived" {
+		t.Fatalf("expected r2 by is_archived=true, got %+v", itemsArch)
+	}
+
+	itemsHasMod, totalHasMod := queryRepos("has_arch_modules=true")
+	if totalHasMod != 1 || itemsHasMod[0].Name != "repo-with-arch" {
+		t.Fatalf("expected r1 by has_arch_modules=true, got %+v", itemsHasMod)
+	}
+
+	itemsNoMod, totalNoMod := queryRepos("has_arch_modules=false")
+	if totalNoMod != 1 || itemsNoMod[0].Name != "repo-manual-archived" {
+		t.Fatalf("expected r2 by has_arch_modules=false, got %+v", itemsNoMod)
+	}
+}

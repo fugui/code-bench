@@ -165,6 +165,13 @@ func main() {
 				apiProtected.POST("/repos/import", handlers.ImportRepos)
 				apiProtected.GET("/repos/export", handlers.ExportRepos)
 
+				syncRepos := apiProtected.Group("/repos")
+				syncRepos.Use(commonAuth.RequireAdmin(commonAuth.RoleBenchAdmin, commonAuth.RolePipelineAdmin))
+				{
+					syncRepos.POST("/sync-from-managed", handlers.SyncReposFromManaged)
+					syncRepos.POST("/deactivate-from-managed", handlers.DeactivateReposFromManaged)
+				}
+
 				// Architecture Element APIs
 				apiProtected.GET("/arch-elements", handlers.GetArchElements)
 				apiProtected.POST("/arch-elements", handlers.CreateArchElement)

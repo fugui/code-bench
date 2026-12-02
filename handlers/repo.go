@@ -385,6 +385,11 @@ func GetRepos(c *gin.Context) {
 	serviceGroup := c.Query("service_group")
 	owner := c.Query("owner")
 	repoName := c.Query("name")
+	repoIDStr := strings.TrimSpace(c.Query("repo_id"))
+	projectIDStr := strings.TrimSpace(c.Query("project_id"))
+	sourceType := strings.TrimSpace(c.Query("source_type"))
+	isArchivedStr := strings.TrimSpace(c.Query("is_archived"))
+	hasArchModules := strings.TrimSpace(c.Query("has_arch_modules"))
 
 	if page < 1 {
 		page = 1
@@ -441,13 +446,42 @@ func GetRepos(c *gin.Context) {
 	if repoName != "" {
 		query = query.Where("repositories.name LIKE ?", "%"+repoName+"%")
 	}
+	if repoIDStr != "" {
+		if parsedRepoID, err := strconv.Atoi(repoIDStr); err == nil && parsedRepoID > 0 {
+			query = query.Where("repositories.id = ?", parsedRepoID)
+		} else {
+			query = query.Where("1 = 0")
+		}
+	}
+	if projectIDStr != "" {
+		query = query.Where("repositories.project_id = ?", projectIDStr)
+	}
+	if sourceType != "" {
+		query = query.Where("repositories.source_type = ?", sourceType)
+	}
+	if isArchivedStr == "true" || isArchivedStr == "false" {
+		query = query.Where("repositories.is_archived = ?", isArchivedStr == "true")
+	}
+	if hasArchModules == "true" {
+		query = query.Where("repositories.id IN (SELECT DISTINCT repo_id FROM architecture_elements WHERE repo_id IS NOT NULL)")
+	} else if hasArchModules == "false" {
+		query = query.Where("repositories.id NOT IN (SELECT DISTINCT repo_id FROM architecture_elements WHERE repo_id IS NOT NULL)")
+	}
 
 	var total int64
 	query.Count(&total)
 
 	var repos []models.Repository
 	offset := (page - 1) * pageSize
-	query.Preload("Department").Preload("Owner").Preload("Subsystem").Preload("Subsystem.Parent").Offset(offset).Limit(pageSize).Find(&repos)
+	if err := query.Preload("Department").Preload("Owner").Preload("Subsystem").Preload("Subsystem.Parent").
+		Order("repositories.id ASC").Offset(offset).Limit(pageSize).Find(&repos).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch repositories"})
+		return
+	}
+	if err := populateRepoArchModules(database.DB, repos); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load repository architecture bindings"})
+		return
+	}
 
 	totalPages := int((total + int64(pageSize) - 1) / int64(pageSize))
 

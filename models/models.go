@@ -32,25 +32,45 @@ const (
 	ArtifactArchDHH = "DHH"
 )
 
+// RepoArchBinding 表示代码仓关联的架构元素轻量视图（供 /api/repos 聚合返回）。
+type RepoArchBinding struct {
+	ID           uint   `json:"id"`
+	Identifier   string `json:"identifier"`
+	NameCn       string `json:"name_cn"`
+	NameEn       string `json:"name_en"`
+	Type         string `json:"type"`
+	ParentID     *uint  `json:"parent_id,omitempty"`
+	FDCode       string `json:"fd_code,omitempty"`
+	Subdirectory string `json:"subdirectory,omitempty"`
+	BuildDir     string `json:"build_dir,omitempty"`
+	FullPath     string `json:"full_path,omitempty"`
+}
+
 type Repository struct {
-	ID             uint                 `gorm:"primaryKey" json:"id"`
-	DepartmentID   *uint                `gorm:"index" json:"department_id"`
-	Department     *Department          `gorm:"foreignKey:DepartmentID" json:"department,omitempty"`
-	Name           string               `gorm:"uniqueIndex;not null" json:"name"`
-	ProjectID      string               `gorm:"default:''" json:"project_id"` // 三方系统中的项目 ID (用于 API 交互)
-	URL            string               `gorm:"not null" json:"url"`          // 仓库 SSH URL 克隆地址
-	HTTPURL        string               `gorm:"default:''" json:"http_url"`   // 仓库 HTTP/HTTPS URL 访问地址
-	OwnerID        uint                 `json:"owner_id"`
-	Owner          User                 `gorm:"foreignKey:OwnerID" json:"owner"`
-	Branch         string               `gorm:"default:master" json:"branch"`  // 主干分支 (默认 master)
-	ProductID      *uint                `gorm:"-" json:"product_id,omitempty"` // 入参辅助消歧字段（不落库）
-	SubsystemID    *uint                `gorm:"index" json:"subsystem_id"`     // 归属子系统 architecture_elements.id
-	Subsystem      *ArchitectureElement `gorm:"foreignKey:SubsystemID" json:"subsystem,omitempty"`
-	ServiceGroup   string               `gorm:"size:30" json:"service_group"`  // 归属子系统标识快照
-	RelatedMembers datatypes.JSON       `json:"related_members"`               // 相关人员 ID 列表 (分析结果将抄送给他们)
-	IsActive       bool                 `gorm:"default:true" json:"is_active"` // 是否启用
-	LastCommitHash string               `json:"last_commit_hash"`              // 最后一次同步提交的 hash 值
-	CreatedAt      time.Time            `json:"created_at"`
+	ID               uint                 `gorm:"primaryKey" json:"id"`
+	DepartmentID     *uint                `gorm:"index" json:"department_id"`
+	Department       *Department          `gorm:"foreignKey:DepartmentID" json:"department,omitempty"`
+	Name             string               `gorm:"uniqueIndex;not null" json:"name"`
+	ProjectID        string               `gorm:"default:''" json:"project_id"` // 三方系统中的项目 ID (用于 API 交互)
+	URL              string               `gorm:"not null" json:"url"`          // 仓库 SSH URL 克隆地址
+	HTTPURL          string               `gorm:"default:''" json:"http_url"`   // 仓库 HTTP/HTTPS URL 访问地址
+	OwnerID          uint                 `json:"owner_id"`
+	Owner            User                 `gorm:"foreignKey:OwnerID" json:"owner"`
+	Branch           string               `gorm:"default:master" json:"branch"`  // 主干分支 (默认 master)
+	ProductID        *uint                `gorm:"-" json:"product_id,omitempty"` // 入参辅助消歧字段（不落库）
+	SubsystemID      *uint                `gorm:"index" json:"subsystem_id"`     // 归属子系统 architecture_elements.id
+	Subsystem        *ArchitectureElement `gorm:"foreignKey:SubsystemID" json:"subsystem,omitempty"`
+	ServiceGroup     string               `gorm:"size:30" json:"service_group"`  // 归属子系统标识快照
+	RelatedMembers   datatypes.JSON       `json:"related_members"`               // 相关人员 ID 列表 (分析结果将抄送给他们)
+	IsActive         bool                 `gorm:"default:true" json:"is_active"` // 是否启用
+	LastCommitHash   string               `json:"last_commit_hash"`              // 最后一次同步提交的 hash 值
+	SourceType       string               `gorm:"size:20;default:'manual';index" json:"source_type"`
+	ManagedGroupPath string               `gorm:"size:255;default:''" json:"managed_group_path"`
+	IsArchived       bool                 `gorm:"default:false;index" json:"is_archived"`
+	SourceSyncedAt   *time.Time           `json:"source_synced_at,omitempty"`
+	ArchModuleCount  int                  `gorm:"-" json:"arch_module_count"`
+	ArchModules      []RepoArchBinding    `gorm:"-" json:"arch_modules,omitempty"`
+	CreatedAt        time.Time            `json:"created_at"`
 }
 
 type ArchitectureElement struct {

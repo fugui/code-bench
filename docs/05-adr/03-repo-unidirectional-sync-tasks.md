@@ -1,6 +1,6 @@
 # ADR-03 详细设计与分阶段 TDD 实施任务分解
 
-- **关联 ADR**：[ADR-03 代码仓单向治理流（`code-pipeline -> code-bench`）与三端架构关联联动（Proposed v1.0）](03-repo-unidirectional-sync-and-arch-linkage.md)
+- **关联 ADR**：[ADR-03 代码仓单向治理流（`code-pipeline -> code-bench`）与三端架构关联联动（Accepted v1.1）](03-repo-unidirectional-sync-and-arch-linkage.md)
 - **日期**：2026-12-02
 - **覆盖仓库**：`code-common`、`code-bench`、`code-pipeline`（兼容核查：`code-shield`、`code-archdoc`、`code-contract`、`code-pdm`、`code-markdocx`）
 
@@ -71,11 +71,11 @@ CREATE INDEX IF NOT EXISTS idx_architecture_elements_repo_id
 > 严格遵守 TDD 红线（Red -> Green -> Refactor）与逐阶段门禁：前一 Milestone 的 `make test && make lint && make build` 全绿通过后，方可推进下一 Milestone。
 
 ### Milestone 1：共享模型底座、单向同步 API 与索引助手（`code-common` + `code-bench`）
-- [ ] **M1-1**：升级 `code-common/backend/models/repository.go` 与 `code-bench/models/models.go` 的 `Repository` 模型，新增 `SourceType`、`ManagedGroupPath`、`IsArchived`、`SourceSyncedAt`。
-- [ ] **M1-2**：实现 `code-bench/database/repo_indexes.go`（`EnsureRepoSyncIndexes`）及 PG 隔离库幂等测试（验证重复执行幂等、空 `project_id` 允许共存、非空重复 `project_id` 拦截）。
-- [ ] **M1-3**：在 `code-bench/handlers/repo.go`（或拆分 `repo_sync.go`）实现 `SyncReposFromManaged`（`POST /api/repos/sync-from-managed`）与 `DeactivateReposFromManaged`（`POST /api/repos/deactivate-from-managed`），挂 `RequireAdmin(RoleBenchAdmin, RolePipelineAdmin)` 与 `commonAudit` 字段级 Diff 审计。
-- [ ] **M1-4**：扩展 `code-bench` `GetRepos` 支持 `repo_id`、`project_id`、`source_type`、`is_archived`、`has_arch_modules` 筛选，并批量聚合返回 `arch_module_count` / `arch_modules`（单次 `IN` 查询无 N+1）。
-- [ ] **M1-5**：编写 `code-bench` 后端单测并验证 `code-common` 与 `code-bench` 的 `make test && make lint && make build` 全绿。
+- [x] **M1-1**：升级 `code-common/backend/models/repository.go` 与 `code-bench/models/models.go` 的 `Repository` 模型，新增 `SourceType`、`ManagedGroupPath`、`IsArchived`、`SourceSyncedAt`。
+- [x] **M1-2**：实现 `code-bench/database/repo_indexes.go`（`EnsureRepoSyncIndexes`）及 PG 隔离库幂等测试（验证重复执行幂等、空 `project_id` 允许共存、非空重复 `project_id` 拦截）。
+- [x] **M1-3**：在 `code-bench/handlers/repo.go`（或拆分 `repo_sync.go`）实现 `SyncReposFromManaged`（`POST /api/repos/sync-from-managed`）与 `DeactivateReposFromManaged`（`POST /api/repos/deactivate-from-managed`），挂 `RequireAdmin(RoleBenchAdmin, RolePipelineAdmin)` 与 `commonAudit` 字段级 Diff 审计。
+- [x] **M1-4**：扩展 `code-bench` `GetRepos` 支持 `repo_id`、`project_id`、`source_type`、`is_archived`、`has_arch_modules` 筛选，并批量聚合返回 `arch_module_count` / `arch_modules`（单次 `IN` 查询无 N+1）。
+- [x] **M1-5**：编写 `code-bench` 后端单测并验证 `code-common` 与 `code-bench` 的 `make test && make lint && make build` 全绿。
 
 ### Milestone 2：`code-pipeline` 唯一修订入口、内部同步客户端与增量推送
 - [ ] **M2-1**：升级 `code-pipeline/models/models.go`（`ManagedRepository` 5 字段、`ManagedRepoApproval.SyncToBench`）与 `models/config.go`（`BenchSyncConfig`）及 `config.yaml.example`。

@@ -2,7 +2,7 @@
 
 - **文档编号**：`03-repo-unidirectional-sync-and-arch-linkage.md`
 - **日期**：2026-12-02
-- **状态**：`Proposed（待审阅定稿 — v1.0）`
+- **状态**：`Accepted（已审阅定稿 — v1.1）`
 - **主责仓库**：`code-common`（共享 `Repository` 模型扩展）、`code-bench`（共享表 DDL 唯一归口、单向同步接收 API、权限收口、代码仓只读总目录与架构树联动）、`code-pipeline`（物理仓唯一源头与修订入口、内部同步客户端、审批与后台增量推送、被管大盘关联展示）
 - **兼容/零破坏核查仓库**：`code-shield`、`code-archdoc`、`code-contract`、`code-pdm`、`code-markdocx`
 - **关联文档**：[ADR-01 架构元素四级层级演进](01-arch-element-product-tier-and-metadata-extension.md)、[ADR-02 部门表树化与 iData 组织人事自动同步](02-department-tree-and-idata-sync.md)、[ADR-03 详细设计与任务分解](03-repo-unidirectional-sync-tasks.md)
@@ -12,6 +12,7 @@
 | 版本 | 日期 | 修订说明 |
 | :--- | :--- | :--- |
 | **v1.0** | 2026-12-02 | 初稿提案：确立 `Git 托管平台 -> code-pipeline -> code-bench -> 下游消费方` 严格单向数据流与零反向依赖原则；定义 `managed_repositories <-> repositories <-> architecture_elements` 数据映射与主外键模型；设计服务端内部同步 API（人工透传 + 后台服务 JWT）、存量基线 M-0 双模式回迁、权限收口与超管兜底、以及三端关联展示与互操作闭环。 |
+| **v1.1** | 2026-12-02 | 审阅通过定稿，正式启动五阶段 TDD 实施。 |
 
 ---
 
