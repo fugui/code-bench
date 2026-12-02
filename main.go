@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 
 	"code-bench/database"
@@ -18,6 +19,7 @@ import (
 	commonAudit "code-common/backend/audit"
 	commonAuth "code-common/backend/auth"
 	commonServer "code-common/backend/server"
+	commonVersion "code-common/backend/version"
 
 	"github.com/gin-gonic/gin"
 )
@@ -27,7 +29,15 @@ var frontendFS embed.FS
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "Path to config file")
+	showVersion := flag.Bool("version", false, "显示版本信息并退出")
 	flag.Parse()
+
+	if *showVersion {
+		commonVersion.PrintCLI("code-bench Portal")
+		os.Exit(0)
+	}
+
+	commonVersion.LogStartup("Code-Bench", "启动微前端门户主服务")
 
 	// 1. Load configuration
 	if err := models.LoadConfig(*configPath); err != nil {

@@ -3,6 +3,8 @@ FRONTEND_DIR    := frontend
 DIST_DIR        := $(FRONTEND_DIR)/dist
 NODE_MODULES    := $(FRONTEND_DIR)/node_modules
 
+include ../code-common/build-utils/version.mk
+
 COMMON_DIR      := ../code-common/frontend/src
 COMMON_SRCS     := $(shell find $(COMMON_DIR) -type f 2>/dev/null)
 
@@ -39,7 +41,7 @@ backend: $(BINARY)
 
 $(BINARY): $(BACKEND_SRCS) $(DIST_DIR)
 	@echo "Building code-bench Go backend..."
-	go build -o $(BINARY)
+	go build -ldflags "$(VERSION_LDFLAGS)" -o $(BINARY)
 
 # 启动本地开发调试服务器
 dev: $(NODE_MODULES)
