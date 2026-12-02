@@ -96,22 +96,22 @@ CREATE INDEX IF NOT EXISTS idx_architecture_elements_repo_id
 - [x] **M4-3**：补充权限越权、409 拦截与 `force_override` 审计级别单测，验证 `make test && make lint && make build` 全绿。
 
 ### Milestone 5：三端关联展示、互操作闭环与深链互跳（前端）
-- [ ] **M5-1（`code-pipeline`）**：改造 `ManagedRepos.tsx` 与 `ManagedApprovals.tsx`：
+- [x] **M5-1（`code-pipeline`）**：改造 `ManagedRepos.tsx` 与 `ManagedApprovals.tsx`：
   - 顶部统计筛选条（已纳管/未纳管/已绑架构/同步失败/已归档）；
   - 表格新增「Bench 纳管态」与「架构关联」列；
   - 新增单/批量编辑元数据抽屉、单/批量纳管操作、失败重试入口；
   - 管控抽屉新增第 3 个 Tab「台账与架构」（支持查看/跳转/快捷绑定架构模块）；
   - 支持 `?repo_id=&tab=` 深链；`ManagedApprovals` 建仓申请支持 `sync_to_bench` 勾选（默认选中）。
-- [ ] **M5-2（`code-bench` 代码仓页）**：改造 `Repositories.tsx`：
+- [x] **M5-2（`code-bench` 代码仓页）**：改造 `Repositories.tsx`：
   - 新增「来源与托管状态」「关联架构模块（气泡展开 + 跳架构树）」展示及对应筛选项；
   - 对 `bench_admin` 转为只读台账，行操作提供只读详情抽屉与「去管控大盘修订 ↗」（检测 `pipeline` 模块可用且 `project_id` 非空）；
   - `super_admin` 折叠区保留兜底手工录入与强制覆盖入口；支持 `?repo_id=` / `?project_id=` 深链。
-- [ ] **M5-3（`code-bench` 架构元素页）**：改造 `ArchitectureTab.tsx`：
+- [x] **M5-3（`code-bench` 架构元素页）**：改造 `ArchitectureTab.tsx`：
   - 左侧树 `group`/`module` 节点增加轻量绑仓状态图标；
   - 选中 `product`/`subsystem` 时右侧下方升级为双 Tab「下级架构元素 | 归属代码仓（含模块落地与归档预警）」；
   - 选中 `group`/`module` 时升级为多入口代码仓胶囊（Git / Bench / Pipeline）+ 跨子系统复用提示；
   - 编辑抽屉升级可搜索、按当前子系统优先分组的代码仓选择器；支持 `?element_id=` 深链。
-- [ ] **M5-4**：全仓执行 `make test && make lint && make build`（含 `check-overlay-guard.mjs` 弹层守卫检查），全部零警告通过并完成交付。
+- [x] **M5-4**：全仓执行 `make test && make lint && make build`（含 `check-overlay-guard.mjs` 弹层守卫检查），全部零警告通过并完成交付。
 
 ---
 

@@ -1,9 +1,10 @@
 import React, { useEffect, useState, useRef, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import {
   Pagination,
   usePagination,
   Drawer,
+  Modal,
   useConfirm,
   EmptyState,
   DepartmentTreeSelect,
@@ -14,11 +15,19 @@ import {
   type Department,
 } from '@code/common';
 
+import { useAuth } from '../App';
 import { useToast } from '../components/Toast';
 import { sshToHttps, resolveRepoWebUrl, httpsToSsh, detectRepoProtocol, extractRepoPath } from '../utils/urlUtils';
+import { fetchActiveModules } from '../utils/moduleLoader';
+import {
+  parseRepoDeepLink,
+  type BenchRepositoryItem,
+  type RepoArchBindingItem,
+} from '../utils/repoLinkage';
 import MemberSearchSelect from '../components/MemberSearchSelect';
 import MultiMemberSearchSelect from '../components/MultiMemberSearchSelect';
 import { AUTH_TOKEN_KEY } from '../config';
+import './Repositories.css';
 
 const inputStyle: React.CSSProperties = {
   width: '100%',
@@ -88,6 +97,8 @@ interface ArchNodeItem {
 function Repositories() {
   const { showToast } = useToast();
   const confirm = useConfirm();
+  const navigate = useNavigate();
+  const { isSuperAdmin } = useAuth();
   const repoFetch = (url: string, options: RequestInit = {}) => {
     return fetch(url, {
       ...options,
@@ -98,9 +109,14 @@ function Repositories() {
     });
   };
 
-  const [repos, setRepos] = useState<any[]>([]);
+  const [repos, setRepos] = useState<BenchRepositoryItem[]>([]);
+  const [hasPipelineModule, setHasPipelineModule] = useState<boolean>(false);
   const [drawerMode, setDrawerMode] = useState<'add' | 'edit' | null>(null);
   const [editingRepoId, setEditingRepoId] = useState<number | null>(null);
+  const [forceOverrideEdit, setForceOverrideEdit] = useState<boolean>(false);
+  const [detailRepo, setDetailRepo] = useState<BenchRepositoryItem | null>(null);
+  const [archModalRepo, setArchModalRepo] = useState<BenchRepositoryItem | null>(null);
+  const [showFallbackTools, setShowFallbackTools] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -131,6 +147,10 @@ function Repositories() {
   const [filterSubsystemId, setFilterSubsystemId] = useState<string>('');
   const [filterOwner, setFilterOwner] = useState<string>('');
   const [filterName, setFilterName] = useState<string>('');
+  const [filterSourceType, setFilterSourceType] = useState<string>('');
+  const [filterArchived, setFilterArchived] = useState<string>('');
+  const [filterHasArch, setFilterHasArch] = useState<string>('');
+  const deepLink = useMemo(() => parseRepoDeepLink(searchParams), [searchParams]);
   const [products, setProducts] = useState<ArchNodeItem[]>([]);
   const [subsystems, setSubsystems] = useState<ArchNodeItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -142,9 +162,25 @@ function Repositories() {
   useEffect(() => {
     fetchRepos();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, filterTeam, filterProductId, filterSubsystemId, filterOwner, filterName]);
+  }, [
+    page,
+    pageSize,
+    filterTeam,
+    filterProductId,
+    filterSubsystemId,
+    filterOwner,
+    filterName,
+    filterSourceType,
+    filterArchived,
+    filterHasArch,
+    deepLink.repoId,
+    deepLink.projectId,
+  ]);
 
   useEffect(() => {
+    fetchActiveModules()
+      .then(mods => setHasPipelineModule(mods.some(m => m.key === 'pipeline')))
+      .catch(() => setHasPipelineModule(false));
     repoFetch('/api/departments')
       .then(res => res.json())
       .then(data => {
@@ -188,6 +224,11 @@ function Repositories() {
     if (filterSubsystemId) params.append('subsystem_id', filterSubsystemId);
     if (filterOwner) params.append('owner', filterOwner);
     if (filterName) params.append('name', filterName);
+    if (filterSourceType) params.append('source_type', filterSourceType);
+    if (filterArchived) params.append('is_archived', filterArchived);
+    if (filterHasArch) params.append('has_arch_modules', filterHasArch);
+    if (deepLink.repoId) params.append('repo_id', deepLink.repoId);
+    if (deepLink.projectId) params.append('project_id', deepLink.projectId);
 
     repoFetch(`/api/repos?${params.toString()}`)
       .then(res => res.json())
@@ -223,10 +264,22 @@ function Repositories() {
       related_members: []
     });
     setEditingRepoId(null);
+    setForceOverrideEdit(false);
     setDrawerMode('add');
   };
 
-  const openEditDrawer = (repo: any) => {
+  const openEditDrawer = async (repo: BenchRepositoryItem) => {
+    let forceOverride = false;
+    if (repo.source_type === 'managed') {
+      const ok = await confirm({
+        title: `强制编辑上游托管仓 "${repo.name}"？`,
+        content: '该代码仓元数据由“被管代码仓大盘”单向同步维护。本地强行覆盖将在下次上游同步时被重新覆盖，且本次操作将写入 P0 级别审计日志。建议优先前往管控大盘修订。',
+        type: 'warning',
+        confirmText: '确认强制编辑',
+      });
+      if (!ok) return;
+      forceOverride = true;
+    }
     const rawUrl = repo.url || '';
     const rawHttpUrl = repo.http_url || (rawUrl ? sshToHttps(rawUrl) : '');
     let resolvedSubId: number | '' = repo.subsystem_id || '';
@@ -259,12 +312,14 @@ function Repositories() {
       related_members: Array.isArray(repo.related_members) ? repo.related_members : []
     });
     setEditingRepoId(repo.id);
+    setForceOverrideEdit(forceOverride);
     setDrawerMode('edit');
   };
 
   const closeDrawer = () => {
     setDrawerMode(null);
     setEditingRepoId(null);
+    setForceOverrideEdit(false);
     setSubmitting(false);
   };
 
@@ -317,22 +372,27 @@ function Repositories() {
   const handleEditRepo = () => {
     setSubmitting(true);
     const selectedSub = subsystems.find(s => s.id === Number(formData.subsystem_id));
+    const payload: Record<string, unknown> = {
+      name: formData.name,
+      url: formData.url,
+      http_url: formData.http_url,
+      owner_id: Number(formData.owner_id) || undefined,
+      branch: formData.branch,
+      department_id: formData.department_id === '' ? null : Number(formData.department_id),
+      product_id: formData.product_id ? Number(formData.product_id) : undefined,
+      subsystem_id: formData.subsystem_id ? Number(formData.subsystem_id) : 0,
+      service_group: selectedSub ? selectedSub.identifier : formData.service_group,
+      project_id: formData.project_id,
+      related_members: formData.related_members
+    };
+    if (forceOverrideEdit) {
+      payload.force_override = true;
+    }
+
     repoFetch(`/api/repos/${editingRepoId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: formData.name,
-        url: formData.url,
-        http_url: formData.http_url,
-        owner_id: Number(formData.owner_id) || undefined,
-        branch: formData.branch,
-        department_id: formData.department_id === '' ? null : Number(formData.department_id),
-        product_id: formData.product_id ? Number(formData.product_id) : undefined,
-        subsystem_id: formData.subsystem_id ? Number(formData.subsystem_id) : 0,
-        service_group: selectedSub ? selectedSub.identifier : formData.service_group,
-        project_id: formData.project_id,
-        related_members: formData.related_members
-      })
+      body: JSON.stringify(payload)
     })
     .then(async res => {
       if (res.ok) {
@@ -430,22 +490,31 @@ function Repositories() {
     });
   };
 
-  const handleDeleteRepo = async (id: number, name: string) => {
+  const handleDeleteRepo = async (repo: BenchRepositoryItem) => {
+    const isManaged = repo.source_type === 'managed';
     const ok = await confirm({
-      title: `确定要删除代码仓 "${name}" 吗？`,
-      content: '删除后所有历史任务记录和扫描数据将同步清理，此操作不可恢复。',
+      title: isManaged
+        ? `⚠️ 强制删除上游托管代码仓 "${repo.name}" 吗？`
+        : `确定要删除代码仓 "${repo.name}" 吗？`,
+      content: isManaged
+        ? '该仓由“被管代码仓大盘”单向同步维护，建议在管控大盘执行取消纳管或归档。强制删除将写入 P0 级别审计并清理关联任务数据，不可恢复。'
+        : '删除后所有历史任务记录和扫描数据将同步清理，此操作不可恢复。',
       type: 'danger',
-      confirmText: '彻底删除',
+      confirmText: isManaged ? '确认强制删除' : '彻底删除',
     });
     if (!ok) return;
 
     try {
-      const res = await repoFetch(`/api/repos/${id}`, { method: 'DELETE' });
+      const endpoint = isManaged
+        ? `/api/repos/${repo.id}?force_override=true`
+        : `/api/repos/${repo.id}`;
+      const res = await repoFetch(endpoint, { method: 'DELETE' });
       if (res.ok) {
         fetchRepos();
         showToast('成功删除代码仓', 'success');
       } else {
-        showToast('删除代码仓失败', 'error');
+        const data = await res.json().catch(() => ({}));
+        showToast(data.error || '删除代码仓失败', 'error');
       }
     } catch (err) {
       console.error('Failed to delete repo', err);
@@ -510,8 +579,8 @@ function Repositories() {
     setPage(1);
   };
 
-  const formatRepoArchLabel = (repo: any): string => {
-    const sub: ArchNodeItem | undefined = repo.subsystem || (repo.subsystem_id ? subsystemMap.get(Number(repo.subsystem_id)) : undefined);
+  const formatRepoArchLabel = (repo: BenchRepositoryItem): string => {
+    const sub: ArchNodeItem | undefined = (repo.subsystem as ArchNodeItem | undefined) || (repo.subsystem_id ? subsystemMap.get(Number(repo.subsystem_id)) : undefined);
     if (sub) {
       const prod = sub.parent || (sub.parent_id ? productMap.get(sub.parent_id) : undefined);
       const subText = `${sub.name_cn || sub.identifier} [${sub.identifier}]`;
@@ -523,8 +592,91 @@ function Repositories() {
     return repo.service_group || '-';
   };
 
+  const formatSyncedTime = (raw?: string): string => {
+    if (!raw) return '-';
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return raw;
+    return d.toLocaleString('zh-CN', { hour12: false });
+  };
+
+  const clearDeepLink = () => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      next.delete('repo_id');
+      next.delete('project_id');
+      next.set('page', '1');
+      return next;
+    }, { replace: true });
+  };
+
   return (
     <div className="flex-col gap-lg w-full">
+      {/* 只读共享台账说明条 */}
+      <div className="code-repo-notice-bar">
+        <div>
+          <strong>CodeBench 全平台代码仓共享台账：</strong>
+          <span style={{ color: 'var(--color-text-secondary)' }}>
+            托管代码仓由“被管代码仓大盘”单向同步推送，作为下游安全扫描、架构文档与契约模块的统一只读目录。如需修订元数据或启停纳管，请前往管控大盘维护。
+          </span>
+        </div>
+        <div className="flex-center gap-sm">
+          {hasPipelineModule && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => navigate('/pipeline/managed-repos/hub')}
+            >
+              前往被管代码仓大盘 ↗
+            </button>
+          )}
+          {isSuperAdmin && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setShowFallbackTools(prev => !prev)}
+            >
+              {showFallbackTools ? '收起超管兜底操作' : '超管兜底操作'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 超管专属外部仓兜底折叠区 */}
+      {isSuperAdmin && showFallbackTools && (
+        <div className="code-repo-fallback-panel">
+          <div style={{ fontSize: 13 }}>
+            <strong style={{ color: 'var(--color-warning)' }}>超管非托管外部仓兜底入口：</strong>
+            <span style={{ color: 'var(--color-text-secondary)', marginLeft: 6 }}>
+              仅用于尚未接入被管代码仓大盘的外部仓临时录入（强制标记为 manual）；已纳管仓的修订请优先使用管控大盘。
+            </span>
+          </div>
+          <div className="flex-center gap-sm">
+            <button type="button" className="btn btn-primary" onClick={openAddDrawer}>手工录入外部仓 (兜底)</button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              CSV 批量导入 (兜底)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 深链定位横幅 */}
+      {(deepLink.repoId || deepLink.projectId) && (
+        <div className="code-repo-deeplink-bar">
+          <div>
+            <span>当前处于深链定位模式：</span>
+            {deepLink.repoId && <strong>Repo ID = {deepLink.repoId}</strong>}
+            {deepLink.projectId && <strong style={{ marginLeft: 8 }}>Project ID = {deepLink.projectId}</strong>}
+          </div>
+          <button type="button" className="btn btn-secondary" onClick={clearDeepLink}>
+            清除定位筛选
+          </button>
+        </div>
+      )}
+
       <div className="flex-between flex-wrap gap-md">
         <div className="flex-center gap-md flex-wrap">
           <div style={{ minWidth: 220 }}>
@@ -566,6 +718,21 @@ function Repositories() {
               );
             })}
           </select>
+          <select value={filterSourceType} onChange={e => handleFilterChange(setFilterSourceType, e.target.value)} className="code-select">
+            <option value="">全部来源</option>
+            <option value="managed">托管大盘同步 (managed)</option>
+            <option value="manual">超管手工兜底 (manual)</option>
+          </select>
+          <select value={filterArchived} onChange={e => handleFilterChange(setFilterArchived, e.target.value)} className="code-select">
+            <option value="">全部归档状态</option>
+            <option value="false">活跃未归档</option>
+            <option value="true">已归档</option>
+          </select>
+          <select value={filterHasArch} onChange={e => handleFilterChange(setFilterHasArch, e.target.value)} className="code-select">
+            <option value="">全部架构绑定</option>
+            <option value="true">已绑架构模块</option>
+            <option value="false">未绑架构模块</option>
+          </select>
           <input type="text" placeholder="按名称过滤..." value={filterName} onChange={e => handleFilterChange(setFilterName, e.target.value)} className="code-input" />
           <input type="text" placeholder="按责任人过滤..." value={filterOwner} onChange={e => handleFilterChange(setFilterOwner, e.target.value)} className="code-input" />
         </div>
@@ -578,14 +745,6 @@ function Repositories() {
             onChange={handleFileUpload} 
             style={{ display: 'none' }} 
           />
-          <button type="button" className="btn btn-primary" onClick={openAddDrawer}>新增代码仓</button>
-          <button 
-            type="button"
-            className="btn btn-secondary" 
-            onClick={() => fileInputRef.current?.click()}
-          >
-            批量导入
-          </button>
           <button 
             type="button"
             className="btn btn-secondary" 
@@ -614,10 +773,11 @@ function Repositories() {
             <thead>
               <tr>
                 <th>名称</th>
+                <th>来源与托管状态</th>
                 <th>归属部门</th>
                 <th>负责人</th>
                 <th>分支</th>
-                <th>归属产品 / 子系统</th>
+                <th>归属产品 / 子系统与架构模块</th>
                 <th style={{ textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
@@ -625,20 +785,35 @@ function Repositories() {
               {repos.length === 0 ? (
                 <EmptyState
                   inTable
-                  colSpan={6}
+                  colSpan={7}
                   type="data"
                   title="暂无匹配的代码仓记录"
-                  description="录入代码仓后即可开展架构关联、自动化巡检与质量分析。"
+                  description={
+                    hasPipelineModule
+                      ? '代码仓统一由“被管代码仓大盘”单向同步至本台账，您可前往大盘纳管代码仓。'
+                      : '当前筛选条件下暂无代码仓记录。'
+                  }
                   action={
-                    <button type="button" className="btn btn-primary" onClick={openAddDrawer}>
-                      录入新代码仓
-                    </button>
+                    hasPipelineModule ? (
+                      <button type="button" className="btn btn-primary" onClick={() => navigate('/pipeline/managed-repos/hub')}>
+                        前往被管代码仓大盘 ↗
+                      </button>
+                    ) : isSuperAdmin ? (
+                      <button type="button" className="btn btn-primary" onClick={openAddDrawer}>
+                        手工录入外部仓 (兜底)
+                      </button>
+                    ) : undefined
                   }
                 />
               ) : repos.map(repo => {
                 const targetUrl = resolveRepoWebUrl(repo.http_url, repo.url);
+                const archModules = repo.arch_modules || [];
+                const archCount = repo.arch_module_count ?? archModules.length;
+                const isHighlighted =
+                  (deepLink.repoId && String(repo.id) === deepLink.repoId) ||
+                  (deepLink.projectId && repo.project_id === deepLink.projectId);
                 return (
-                  <tr key={repo.id}>
+                  <tr key={repo.id} className={isHighlighted ? 'code-repo-row--highlight' : undefined}>
                     <td style={{ fontWeight: 500 }}>
                       {targetUrl ? (
                         <a
@@ -662,6 +837,29 @@ function Repositories() {
                       )}
                     </td>
                     <td>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span
+                            className={`code-repo-pill ${repo.source_type === 'managed' ? 'code-repo-pill--managed' : 'code-repo-pill--manual'}`}
+                            title={repo.source_synced_at ? `最近同步时间: ${formatSyncedTime(repo.source_synced_at)}` : undefined}
+                          >
+                            {repo.source_type === 'managed' ? '托管同步' : '超管手工'}
+                          </span>
+                          {repo.is_archived && (
+                            <span className="code-repo-pill code-repo-pill--archived">已归档</span>
+                          )}
+                          {repo.is_active === false && (
+                            <span className="code-repo-pill code-repo-pill--inactive">已停用</span>
+                          )}
+                        </div>
+                        {repo.managed_group_path && (
+                          <span className="text-muted" style={{ fontSize: '0.75rem' }} title={repo.managed_group_path}>
+                            组: {repo.managed_group_path}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td>
                       {(() => {
                         const rawPath = getDepartmentDisplayPath(repo.department);
                         if (!rawPath) {
@@ -679,17 +877,70 @@ function Repositories() {
                     </td>
                     <td>
                       {repo.owner ? (
-                        <span title={repo.owner.id}>{repo.owner.name}<span className="text-muted" style={{ fontSize: '0.8rem', marginLeft: 4 }}>({repo.owner.employee_id || repo.owner.id})</span></span>
+                        <span title={String(repo.owner.id)}>{repo.owner.name}<span className="text-muted" style={{ fontSize: '0.8rem', marginLeft: 4 }}>({repo.owner.employee_id || repo.owner.id})</span></span>
                       ) : (
                         <span className="text-muted">{repo.owner_id || '-'}</span>
                       )}
                     </td>
                     <td><span className="code-badge code-badge--muted">{repo.branch}</span></td>
-                    <td>{formatRepoArchLabel(repo)}</td>
+                    <td>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                        <span>{formatRepoArchLabel(repo)}</span>
+                        {archCount > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => setArchModalRepo(repo)}
+                            className="code-repo-pill code-repo-pill--arch-count"
+                            title={archModules.map(m => m.full_path).join('\n')}
+                          >
+                            已绑 {archCount} 个架构模块
+                          </button>
+                        ) : (
+                          <span className="code-repo-pill code-repo-pill--archived">未绑模块</span>
+                        )}
+                      </div>
+                    </td>
                     <td style={{ textAlign: 'right' }}>
-                      <div className="flex-center gap-xs" style={{ justifyContent: 'flex-end' }}>
-                        <button type="button" className="btn btn-secondary" onClick={() => openEditDrawer(repo)} style={{ padding: '4px 8px', fontSize: 12 }}>编辑</button>
-                        <button type="button" className="btn btn-danger" onClick={() => handleDeleteRepo(repo.id, repo.name)} style={{ padding: '4px 8px', fontSize: 12 }}>删除</button>
+                      <div className="flex-center gap-xs" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => setDetailRepo(repo)}
+                          style={{ padding: '4px 8px', fontSize: 12 }}
+                        >
+                          详情
+                        </button>
+                        {hasPipelineModule && repo.project_id && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => navigate(`/pipeline/managed-repos/hub?repo_id=${encodeURIComponent(repo.project_id!)}&tab=links`)}
+                            style={{ padding: '4px 8px', fontSize: 12 }}
+                            title="前往被管代码仓大盘修订元信息或快捷绑定架构"
+                          >
+                            去管控大盘 ↗
+                          </button>
+                        )}
+                        {isSuperAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => openEditDrawer(repo)}
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                            >
+                              {repo.source_type === 'managed' ? '强制编辑' : '编辑'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger"
+                              onClick={() => handleDeleteRepo(repo)}
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                            >
+                              {repo.source_type === 'managed' ? '强制删除' : '删除'}
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -708,8 +959,8 @@ function Repositories() {
       <Drawer
         open={!!drawerMode}
         onClose={closeDrawer}
-        title={drawerMode === 'edit' ? '编辑代码仓' : '新增代码仓'}
-        subtitle={drawerMode === 'edit' ? `配置 ${formData.name || '代码仓'} 的克隆地址、协议及组织关联` : '录入新代码仓并配置克隆协议、主干分支及归属团队'}
+        title={drawerMode === 'edit' ? (forceOverrideEdit ? '强制编辑托管代码仓（超管兜底）' : '编辑代码仓') : '手工录入外部仓（超管兜底）'}
+        subtitle={drawerMode === 'edit' ? `配置 ${formData.name || '代码仓'} 的克隆地址、协议及组织关联` : '仅用于非托管外部仓兜底录入，托管仓请前往被管代码仓大盘管理'}
         width="md"
         footer={
           <div style={{ display: 'flex', gap: '0.75rem', width: '100%', justifyContent: 'flex-end' }}>
@@ -756,6 +1007,12 @@ function Repositories() {
         }
       >
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+          {drawerMode === 'edit' && forceOverrideEdit && (
+            <div className="code-repo-override-banner">
+              <strong>⚠️ 超管强制覆盖提示：</strong>
+              当前仓库为上游单向托管仓，保存后将携带 <code>force_override=true</code> 写入 P0 级审计，且该字段可能在下次上游同步时被被管代码仓大盘重新对齐。
+            </div>
+          )}
           
           {/* 区块一：代码仓地址与协议 */}
           <div style={cardSectionStyle}>
@@ -1071,6 +1328,190 @@ function Repositories() {
 
         </form>
       </Drawer>
+
+      {/* 只读代码仓详情抽屉（面向全员与普通管理员，附管控大盘与架构模块深链） */}
+      <Drawer
+        open={!!detailRepo}
+        onClose={() => setDetailRepo(null)}
+        title={detailRepo ? `代码仓详情：${detailRepo.name}` : '代码仓详情'}
+        subtitle="CodeBench 只读共享台账视角"
+        width="md"
+        footer={
+          detailRepo && (
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', width: '100%' }}>
+              {hasPipelineModule && detailRepo.project_id && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    const pid = detailRepo.project_id!;
+                    setDetailRepo(null);
+                    navigate(`/pipeline/managed-repos/hub?repo_id=${encodeURIComponent(pid)}&tab=links`);
+                  }}
+                >
+                  去管控大盘修订 ↗
+                </button>
+              )}
+              <button type="button" className="btn btn-secondary" onClick={() => setDetailRepo(null)}>
+                关闭
+              </button>
+            </div>
+          )
+        }
+      >
+        {detailRepo && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="code-repo-detail-card">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span className={`code-repo-pill ${detailRepo.source_type === 'managed' ? 'code-repo-pill--managed' : 'code-repo-pill--manual'}`}>
+                  {detailRepo.source_type === 'managed' ? '托管大盘同步 (managed)' : '超管手工兜底 (manual)'}
+                </span>
+                {detailRepo.is_archived && <span className="code-repo-pill code-repo-pill--archived">已归档</span>}
+                {detailRepo.is_active === false && <span className="code-repo-pill code-repo-pill--inactive">已停用</span>}
+              </div>
+              <div className="code-repo-detail-grid">
+                <div>
+                  <span className="code-repo-detail-label">台账 ID / 托管 Project ID</span>
+                  <span className="code-repo-detail-value">#{detailRepo.id} / {detailRepo.project_id || '-'}</span>
+                </div>
+                <div>
+                  <span className="code-repo-detail-label">主干分支</span>
+                  <span className="code-repo-detail-value">{detailRepo.branch || '-'}</span>
+                </div>
+                <div>
+                  <span className="code-repo-detail-label">归属嵌套组</span>
+                  <span className="code-repo-detail-value">{detailRepo.managed_group_path || '-'}</span>
+                </div>
+                <div>
+                  <span className="code-repo-detail-label">最近同步时间</span>
+                  <span className="code-repo-detail-value">{formatSyncedTime(detailRepo.source_synced_at)}</span>
+                </div>
+                <div>
+                  <span className="code-repo-detail-label">归属产品 / 子系统</span>
+                  <span className="code-repo-detail-value">{formatRepoArchLabel(detailRepo)}</span>
+                </div>
+                <div>
+                  <span className="code-repo-detail-label">责任人</span>
+                  <span className="code-repo-detail-value">
+                    {detailRepo.owner ? `${detailRepo.owner.name} (${detailRepo.owner.employee_id || detailRepo.owner.id})` : (detailRepo.owner_id || '-')}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="code-repo-detail-card">
+              <strong style={{ fontSize: 13 }}>克隆地址与链接</strong>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div>
+                  <span className="code-repo-detail-label">SSH 地址</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <code style={{ fontSize: 12, wordBreak: 'break-all', flex: 1 }}>{detailRepo.url || '-'}</code>
+                    {detailRepo.url && (
+                      <button type="button" className="btn btn-secondary" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => handleCopy(detailRepo.url, 'detail-ssh')}>
+                        {copiedKey === 'detail-ssh' ? '已复制' : '复制'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <span className="code-repo-detail-label">HTTPS 地址</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <code style={{ fontSize: 12, wordBreak: 'break-all', flex: 1 }}>{detailRepo.http_url || '-'}</code>
+                    {detailRepo.http_url && (
+                      <button type="button" className="btn btn-secondary" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => handleCopy(detailRepo.http_url!, 'detail-https')}>
+                        {copiedKey === 'detail-https' ? '已复制' : '复制'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="code-repo-detail-card">
+              <strong style={{ fontSize: 13 }}>
+                已关联架构模块 ({detailRepo.arch_module_count ?? (detailRepo.arch_modules?.length || 0)})
+              </strong>
+              {(detailRepo.arch_modules || []).length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                  暂未绑定任何架构功能组或模块。
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {(detailRepo.arch_modules || []).map((m: RepoArchBindingItem) => (
+                    <div key={m.id} className="code-repo-module-row">
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                        <span style={{ fontSize: 13, fontWeight: 600 }}>{m.full_path}</span>
+                        <span style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                          标识: {m.identifier}{m.fd_code ? ` · ${m.fd_code}` : ''}{m.subdirectory ? ` · 子目录: ${m.subdirectory}` : ''}{m.build_dir ? ` · 构建: ${m.build_dir}` : ''}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '4px 8px', fontSize: 12, flexShrink: 0 }}
+                        onClick={() => {
+                          setDetailRepo(null);
+                          navigate(`/admin/teams/architecture?element_id=${m.id}`);
+                        }}
+                      >
+                        定位架构树 ↗
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </Drawer>
+
+      {/* 关联架构模块气泡详情弹窗 */}
+      <Modal
+        open={!!archModalRepo}
+        onClose={() => setArchModalRepo(null)}
+        title={archModalRepo ? `关联架构模块：${archModalRepo.name}` : '关联架构模块'}
+        width="lg"
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" className="btn btn-secondary" onClick={() => setArchModalRepo(null)}>
+              关闭
+            </button>
+          </div>
+        }
+      >
+        {archModalRepo && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {(archModalRepo.arch_modules || []).length === 0 ? (
+              <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>暂未绑定架构模块。</div>
+            ) : (
+              (archModalRepo.arch_modules || []).map((m: RepoArchBindingItem) => (
+                <div key={m.id} className="code-repo-module-row">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{m.full_path}</div>
+                    <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                      <span>标识: {m.identifier}</span>
+                      {m.fd_code && <span>FD: {m.fd_code}</span>}
+                      {m.subdirectory && <span>子目录: {m.subdirectory}</span>}
+                      {m.build_dir && <span>构建目录: {m.build_dir}</span>}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ padding: '4px 10px', fontSize: 12, flexShrink: 0 }}
+                    onClick={() => {
+                      setArchModalRepo(null);
+                      navigate(`/admin/teams/architecture?element_id=${m.id}`);
+                    }}
+                  >
+                    定位架构树 ↗
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

@@ -279,3 +279,116 @@
   background: var(--color-bg-muted);
   z-index: 1;
 }
+
+.code-arch-tree-repo-dot {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: 0.25rem;
+}
+
+.code-arch-tree-repo-dot--active {
+  color: var(--color-success);
+}
+
+.code-arch-tree-repo-dot--warn {
+  color: var(--color-warning);
+}
+
+.code-arch-tree-repo-dot--none {
+  color: var(--color-text-muted);
+  opacity: 0.55;
+}
+
+.code-arch-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.code-arch-subtab {
+  padding: 0.4rem 0.85rem;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--color-border-primary);
+  background: var(--color-bg-surface);
+  color: var(--color-text-secondary);
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.code-arch-subtab:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+.code-arch-subtab--active {
+  background: var(--color-primary-subtle);
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.code-arch-coverage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.6rem 0.9rem;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--color-border-primary);
+  background: var(--color-bg-app);
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+  flex-shrink: 0;
+}
+
+.code-arch-coverage-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+
+.code-arch-repo-capsule {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--color-border-primary);
+  background: var(--color-bg-surface);
+}
+
+.code-arch-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: var(--radius-xs, 4px);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.code-arch-status-pill--success {
+  background: var(--color-success-subtle);
+  color: var(--color-success);
+}
+
+.code-arch-status-pill--warning {
+  background: var(--color-warning-subtle);
+  color: var(--color-warning);
+}
+
+.code-arch-status-pill--danger {
+  background: var(--color-danger-subtle);
+  color: var(--color-danger);
+}
+
+.code-arch-status-pill--muted {
+  background: var(--color-bg-muted);
+  color: var(--color-text-secondary);
+}
+
