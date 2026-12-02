@@ -157,13 +157,18 @@ func main() {
 					adminUsers.POST("/:id/sync-department", handlers.SyncUserDepartment)
 				}
 
-				// Repository APIs
+				// Repository APIs (只读与导出全员可用；手工兜底写操作仅限 super_admin；单向同步对 bench_admin/pipeline_admin 开放)
 				apiProtected.GET("/repos", handlers.GetRepos)
-				apiProtected.POST("/repos", handlers.CreateRepo)
-				apiProtected.PATCH("/repos/:id", handlers.UpdateRepo)
-				apiProtected.DELETE("/repos/:id", handlers.DeleteRepo)
-				apiProtected.POST("/repos/import", handlers.ImportRepos)
 				apiProtected.GET("/repos/export", handlers.ExportRepos)
+
+				superAdminRepos := apiProtected.Group("/repos")
+				superAdminRepos.Use(commonAuth.RequireAdmin())
+				{
+					superAdminRepos.POST("", handlers.CreateRepo)
+					superAdminRepos.PATCH("/:id", handlers.UpdateRepo)
+					superAdminRepos.DELETE("/:id", handlers.DeleteRepo)
+					superAdminRepos.POST("/import", handlers.ImportRepos)
+				}
 
 				syncRepos := apiProtected.Group("/repos")
 				syncRepos.Use(commonAuth.RequireAdmin(commonAuth.RoleBenchAdmin, commonAuth.RolePipelineAdmin))
@@ -172,11 +177,15 @@ func main() {
 					syncRepos.POST("/deactivate-from-managed", handlers.DeactivateReposFromManaged)
 				}
 
-				// Architecture Element APIs
+				// Architecture Element APIs (全员可读，增删改限 bench_admin / super_admin)
 				apiProtected.GET("/arch-elements", handlers.GetArchElements)
-				apiProtected.POST("/arch-elements", handlers.CreateArchElement)
-				apiProtected.PATCH("/arch-elements/:id", handlers.UpdateArchElement)
-				apiProtected.DELETE("/arch-elements/:id", handlers.DeleteArchElement)
+				adminArch := apiProtected.Group("/arch-elements")
+				adminArch.Use(commonAuth.RequireAdmin(commonAuth.RoleBenchAdmin))
+				{
+					adminArch.POST("", handlers.CreateArchElement)
+					adminArch.PATCH("/:id", handlers.UpdateArchElement)
+					adminArch.DELETE("/:id", handlers.DeleteArchElement)
+				}
 
 				// Feedback APIs
 				apiProtected.GET("/feedbacks", handlers.GetFeedbacks)

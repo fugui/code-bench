@@ -91,9 +91,9 @@ CREATE INDEX IF NOT EXISTS idx_architecture_elements_repo_id
 - [x] **M3-3**：执行 `code-bench` `make test && make lint && make build` 验证全绿。
 
 ### Milestone 4：`code-bench` 权限收口与超管兜底机制
-- [ ] **M4-1**：在 `code-bench/main.go` 收口 `/api/repos` 写路由（`POST`/`PATCH`/`DELETE`/`POST /import`）为 `RequireAdmin()`（仅 `super_admin`），为 `/api/arch-elements` 写路由增加 `RequireAdmin(RoleBenchAdmin)`。
-- [ ] **M4-2**：更新 `code-bench/handlers/repo.go` 的 `UpdateRepo`：对 `source_type == "managed"` 仓默认返回 `409`，仅 `super_admin` 显式传 `force_override=true` 时允许修改并记录 `AuditLevelP0` 审计。
-- [ ] **M4-3**：补充权限越权、409 拦截与 `force_override` 审计级别单测，验证 `make test && make lint && make build` 全绿。
+- [x] **M4-1**：在 `code-bench/main.go` 收口 `/api/repos` 写路由（`POST`/`PATCH`/`DELETE`/`POST /import`）为 `RequireAdmin()`（仅 `super_admin`），为 `/api/arch-elements` 写路由增加 `RequireAdmin(RoleBenchAdmin)`。
+- [x] **M4-2**：更新 `code-bench/handlers/repo.go` 的 `UpdateRepo`：对 `source_type == "managed"` 仓默认返回 `409`，仅 `super_admin` 显式传 `force_override=true` 时允许修改并记录 `AuditLevelP0` 审计。
+- [x] **M4-3**：补充权限越权、409 拦截与 `force_override` 审计级别单测，验证 `make test && make lint && make build` 全绿。
 
 ### Milestone 5：三端关联展示、互操作闭环与深链互跳（前端）
 - [ ] **M5-1（`code-pipeline`）**：改造 `ManagedRepos.tsx` 与 `ManagedApprovals.tsx`：

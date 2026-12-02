@@ -671,6 +671,7 @@ func CreateRepo(c *gin.Context) {
 	if repo.DepartmentID != nil && *repo.DepartmentID == 0 {
 		repo.DepartmentID = nil
 	}
+	repo.SourceType = "manual"
 
 	if err := database.DB.Create(&repo).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -702,13 +703,28 @@ func DeleteRepo(c *gin.Context) {
 		return
 	}
 
+	forceOverride := c.Query("force_override") == "true"
+	if repo.SourceType == "managed" && !forceOverride {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "该代码仓由 Code-Pipeline 托管大盘同步维护，请前往被管代码仓大盘操作；如需超管应急删除请显式传入 force_override=true",
+		})
+		return
+	}
+
 	if err := database.DB.Delete(&repo).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to delete repository"})
 		return
 	}
 
-	commonAudit.SetAuditContext(c, "repo", "delete", models.AuditLevelP1,
-		fmt.Sprintf("删除了代码仓: %s", repo.Name),
+	auditLevel := models.AuditLevelP1
+	summary := fmt.Sprintf("删除了代码仓: %s", repo.Name)
+	if repo.SourceType == "managed" && forceOverride {
+		auditLevel = models.AuditLevelP0
+		summary = fmt.Sprintf("[超管强制覆盖] 删除了托管代码仓: %s", repo.Name)
+	}
+
+	commonAudit.SetAuditContext(c, "repo", "delete", auditLevel,
+		summary,
 		"repository", fmt.Sprintf("%d", repo.ID), repo.Name,
 		repo, nil)
 
@@ -739,9 +755,17 @@ func UpdateRepo(c *gin.Context) {
 		RelatedMembers *[]string `json:"related_members"`
 		ProjectID      *string   `json:"project_id"`
 		HTTPURL        *string   `json:"http_url"`
+		ForceOverride  bool      `json:"force_override"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if repo.SourceType == "managed" && !input.ForceOverride {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "该代码仓由 Code-Pipeline 托管大盘同步维护，请前往被管代码仓大盘修订；如需超管应急覆盖请显式传入 force_override=true",
+		})
 		return
 	}
 
@@ -904,8 +928,15 @@ func UpdateRepo(c *gin.Context) {
 	// Reload with associations
 	database.DB.Preload("Department").Preload("Owner").Preload("Subsystem").Preload("Subsystem.Parent").First(&repo, id)
 
-	commonAudit.SetAuditContext(c, "repo", "update", models.AuditLevelP1,
-		fmt.Sprintf("修改了代码仓: %s (%s)", repo.Name, repo.URL),
+	auditLevel := models.AuditLevelP1
+	summary := fmt.Sprintf("修改了代码仓: %s (%s)", repo.Name, repo.URL)
+	if repo.SourceType == "managed" && input.ForceOverride {
+		auditLevel = models.AuditLevelP0
+		summary = fmt.Sprintf("[超管强制覆盖] 修改了托管代码仓: %s (%s)", repo.Name, repo.URL)
+	}
+
+	commonAudit.SetAuditContext(c, "repo", "update", auditLevel,
+		summary,
 		"repository", fmt.Sprintf("%d", repo.ID), repo.Name,
 		oldRepo, repo)
 
@@ -1192,6 +1223,7 @@ func ImportRepos(c *gin.Context) {
 			SubsystemID:  &resolvedSubsystemID,
 			ServiceGroup: resolvedSubsystem,
 			IsActive:     true,
+			SourceType:   "manual",
 		}
 		if err := database.DB.Create(&repo).Error; err == nil {
 			successCount++
