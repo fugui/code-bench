@@ -27,25 +27,10 @@ type ManagedRepoExistingArchBind struct {
 	BuildDir     string `json:"build_dir,omitempty"`
 }
 
-// ManagedRepoCreateArchSpec 表示单向同步时新建架构节点规格。
-type ManagedRepoCreateArchSpec struct {
-	ParentID     uint   `json:"parent_id"`
-	Type         string `json:"type"` // "module" | "group"
-	Identifier   string `json:"identifier"`
-	NameCn       string `json:"name_cn"`
-	NameEn       string `json:"name_en"`
-	FDCode       string `json:"fd_code,omitempty"`
-	Subdirectory string `json:"subdirectory,omitempty"`
-	BuildDir     string `json:"build_dir,omitempty"`
-	Artifacts    string `json:"artifacts,omitempty"`
-	Description  string `json:"description,omitempty"`
-}
-
-// ManagedRepoArchBindingInput 表示代码仓单向同步携带的架构元素绑定/新建指令。
+// ManagedRepoArchBindingInput 表示代码仓单向同步携带的架构元素绑定指令（仅支持已有节点）。
 type ManagedRepoArchBindingInput struct {
-	Mode       string                        `json:"mode"` // "existing" | "create"
-	Bindings   []ManagedRepoExistingArchBind `json:"bindings,omitempty"`
-	CreateSpec *ManagedRepoCreateArchSpec    `json:"create_spec,omitempty"`
+	Mode     string                        `json:"mode"` // "existing"
+	Bindings []ManagedRepoExistingArchBind `json:"bindings,omitempty"`
 }
 
 // ManagedRepoSyncItem 表示由 code-pipeline 单向推送过来的单条代码仓同步数据。
@@ -185,7 +170,7 @@ func syncSingleManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID ui
 			return fmt.Errorf("%s", res.Error)
 		}
 
-		boundIDs, bindAction, bindErr := applyArchBindingTx(tx, afterRepo.ID, item.OwnerID, item.ArchBinding)
+		boundIDs, bindAction, bindErr := applyArchBindingTx(tx, afterRepo.ID, item.ArchBinding)
 		if bindErr != nil {
 			finalRes = ManagedRepoSyncResult{
 				ProjectID: res.ProjectID,
@@ -213,142 +198,105 @@ func syncSingleManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID ui
 	return finalRes, finalBefore, finalAfter
 }
 
-func applyArchBindingTx(tx *gorm.DB, benchRepoID uint, ownerID *uint, binding *ManagedRepoArchBindingInput) ([]uint, string, error) {
+type archBindingTarget struct {
+	element models.ArchitectureElement
+	updates map[string]interface{}
+}
+
+func applyArchBindingTx(tx *gorm.DB, benchRepoID uint, binding *ManagedRepoArchBindingInput) ([]uint, string, error) {
 	if binding == nil {
 		return nil, "", nil
 	}
-	switch binding.Mode {
-	case "existing":
-		if len(binding.Bindings) == 0 {
-			return nil, "error", fmt.Errorf("existing 模式至少需要绑定一个架构元素")
-		}
-		seen := make(map[uint]bool, len(binding.Bindings))
-		boundIDs := make([]uint, 0, len(binding.Bindings))
-		for _, b := range binding.Bindings {
-			if b.ElementID == 0 {
-				return nil, "error", fmt.Errorf("架构元素 ID 不能为空")
-			}
-			if seen[b.ElementID] {
-				continue
-			}
-			seen[b.ElementID] = true
-
-			var el models.ArchitectureElement
-			if err := tx.First(&el, b.ElementID).Error; err != nil {
-				return nil, "error", fmt.Errorf("架构元素 ID %d 不存在", b.ElementID)
-			}
-			if el.Type != models.ArchTypeGroup && el.Type != models.ArchTypeModule {
-				return nil, "error", fmt.Errorf("架构元素 %s [%s] 类型为 %s，仅支持绑定功能组或功能模块", el.NameCn, el.Identifier, el.Type)
-			}
-			if el.RepoID != nil && *el.RepoID != 0 && *el.RepoID != benchRepoID {
-				return nil, "conflict", fmt.Errorf("架构元素 %s [%s] 已绑定其他代码仓", el.NameCn, el.Identifier)
-			}
-
-			updates := map[string]interface{}{
-				"repo_id": benchRepoID,
-			}
-			if strings.TrimSpace(b.Subdirectory) != "" {
-				subdir, err := normalizeSubdirField(b.Subdirectory)
-				if err != nil {
-					return nil, "error", err
-				}
-				updates["subdirectory"] = subdir
-			}
-			if strings.TrimSpace(b.BuildDir) != "" {
-				buildDir, err := normalizeAndValidateBuildDir(b.BuildDir)
-				if err != nil {
-					return nil, "error", err
-				}
-				updates["build_dir"] = buildDir
-			}
-			if err := tx.Model(&el).Updates(updates).Error; err != nil {
-				return nil, "error", fmt.Errorf("绑定架构元素 %d 失败: %w", el.ID, err)
-			}
-			boundIDs = append(boundIDs, el.ID)
-		}
-		return boundIDs, "", nil
-
-	case "create":
-		spec := binding.CreateSpec
-		if spec == nil {
-			return nil, "error", fmt.Errorf("create 模式缺少 create_spec")
-		}
-		nodeType := strings.TrimSpace(spec.Type)
-		if nodeType != models.ArchTypeModule && nodeType != models.ArchTypeGroup {
-			return nil, "error", fmt.Errorf("新建架构元素仅支持 module 或 group 类型")
-		}
-		identifier := strings.ToUpper(strings.TrimSpace(spec.Identifier))
-		if identifier == "" || !archIdentifierRegex.MatchString(identifier) {
-			return nil, "error", fmt.Errorf("标识名称必须由大写英文字母、数字、下划线或连字符组成")
-		}
-		nameCn := strings.TrimSpace(spec.NameCn)
-		nameEn := strings.TrimSpace(spec.NameEn)
-		if nameCn == "" || nameEn == "" {
-			return nil, "error", fmt.Errorf("新建架构元素中英文名称不能为空")
-		}
-		if spec.ParentID == 0 {
-			return nil, "error", fmt.Errorf("新建架构元素必须指定父级节点")
-		}
-		parentID := spec.ParentID
-
-		buildDir, err := normalizeAndValidateBuildDir(spec.BuildDir)
-		if err != nil {
-			return nil, "error", err
-		}
-		artifacts, err := normalizeAndValidateArtifacts(spec.Artifacts)
-		if err != nil {
-			return nil, "error", err
-		}
-		fdCode, err := normalizeAndValidateFDCode(spec.FDCode)
-		if err != nil {
-			return nil, "error", err
-		}
-		subdir, err := normalizeSubdirField(spec.Subdirectory)
-		if err != nil {
-			return nil, "error", err
-		}
-		if nodeType == models.ArchTypeModule && subdir == "" && buildDir != "" && !strings.Contains(buildDir, ";") {
-			subdir = buildDir
-		}
-
-		if err := validateArchHierarchy(tx, 0, nodeType, &parentID); err != nil {
-			return nil, "error", err
-		}
-
-		// 重试幂等：若该仓库已创建过同父级同标识节点，直接返回命中结果
-		var existingEl models.ArchitectureElement
-		if err := tx.Where("type = ? AND parent_id = ? AND UPPER(identifier) = UPPER(?) AND repo_id = ?",
-			nodeType, parentID, identifier, benchRepoID).First(&existingEl).Error; err == nil {
-			return []uint{existingEl.ID}, "", nil
-		}
-
-		if err := validateArchUniqueness(tx, 0, nodeType, identifier, &parentID); err != nil {
-			return nil, "conflict", err
-		}
-
-		repoIDCopy := benchRepoID
-		newEl := models.ArchitectureElement{
-			Identifier:   identifier,
-			NameCn:       nameCn,
-			NameEn:       nameEn,
-			Type:         nodeType,
-			ParentID:     &parentID,
-			OwnerID:      ownerID,
-			RepoID:       &repoIDCopy,
-			BuildDir:     buildDir,
-			Artifacts:    artifacts,
-			FDCode:       fdCode,
-			Subdirectory: subdir,
-			Description:  strings.TrimSpace(spec.Description),
-		}
-		if err := tx.Create(&newEl).Error; err != nil {
-			return nil, "error", fmt.Errorf("创建架构元素失败: %w", err)
-		}
-		return []uint{newEl.ID}, "", nil
-
-	default:
-		return nil, "error", fmt.Errorf("不支持的架构绑定模式: %q", binding.Mode)
+	if binding.Mode != "existing" {
+		return nil, "error", fmt.Errorf("不支持的架构绑定模式 %q：请先在架构元素管理中创建节点后再申请绑定", binding.Mode)
 	}
+	if len(binding.Bindings) == 0 {
+		return nil, "error", fmt.Errorf("existing 模式至少需要绑定一个架构元素")
+	}
+
+	seen := make(map[uint]bool, len(binding.Bindings))
+	targets := make([]archBindingTarget, 0, len(binding.Bindings))
+	selectedMap := make(map[uint]models.ArchitectureElement, len(binding.Bindings))
+
+	for _, b := range binding.Bindings {
+		if b.ElementID == 0 {
+			return nil, "error", fmt.Errorf("架构元素 ID 不能为空")
+		}
+		if seen[b.ElementID] {
+			continue
+		}
+		seen[b.ElementID] = true
+
+		var el models.ArchitectureElement
+		if err := tx.First(&el, b.ElementID).Error; err != nil {
+			return nil, "error", fmt.Errorf("架构元素 ID %d 不存在", b.ElementID)
+		}
+		if el.Type != models.ArchTypeGroup && el.Type != models.ArchTypeModule {
+			return nil, "error", fmt.Errorf("架构元素 %s [%s] 类型为 %s，仅支持绑定功能组或功能模块", el.NameCn, el.Identifier, el.Type)
+		}
+		if el.RepoID != nil && *el.RepoID != 0 && *el.RepoID != benchRepoID {
+			return nil, "conflict", fmt.Errorf("架构元素 %s [%s] 已绑定其他代码仓", el.NameCn, el.Identifier)
+		}
+
+		updates := map[string]interface{}{
+			"repo_id": benchRepoID,
+		}
+		if strings.TrimSpace(b.Subdirectory) != "" {
+			subdir, err := normalizeSubdirField(b.Subdirectory)
+			if err != nil {
+				return nil, "error", err
+			}
+			updates["subdirectory"] = subdir
+		}
+		if strings.TrimSpace(b.BuildDir) != "" {
+			buildDir, err := normalizeAndValidateBuildDir(b.BuildDir)
+			if err != nil {
+				return nil, "error", err
+			}
+			updates["build_dir"] = buildDir
+		}
+
+		selectedMap[el.ID] = el
+		targets = append(targets, archBindingTarget{element: el, updates: updates})
+	}
+
+	// 父子互斥校验：不允许同时绑定功能组及其下属节点
+	if len(targets) > 1 {
+		var allNodes []models.ArchitectureElement
+		if err := tx.Select("id, parent_id, name_cn, identifier").Find(&allNodes).Error; err != nil {
+			return nil, "error", fmt.Errorf("校验架构父子互斥失败: %w", err)
+		}
+		nodeMap := make(map[uint]models.ArchitectureElement, len(allNodes))
+		for _, n := range allNodes {
+			nodeMap[n.ID] = n
+		}
+		for _, t := range targets {
+			visited := map[uint]bool{t.element.ID: true}
+			curr := t.element.ParentID
+			for curr != nil && *curr > 0 && !visited[*curr] {
+				visited[*curr] = true
+				if ancestor, ok := selectedMap[*curr]; ok {
+					return nil, "error", fmt.Errorf("架构元素 %s [%s] 与其父级功能组 %s [%s] 不能同时绑定到同一代码仓",
+						t.element.NameCn, t.element.Identifier, ancestor.NameCn, ancestor.Identifier)
+				}
+				parentNode, ok := nodeMap[*curr]
+				if !ok {
+					break
+				}
+				curr = parentNode.ParentID
+			}
+		}
+	}
+
+	boundIDs := make([]uint, 0, len(targets))
+	for _, t := range targets {
+		el := t.element
+		if err := tx.Model(&el).Updates(t.updates).Error; err != nil {
+			return nil, "error", fmt.Errorf("绑定架构元素 %d 失败: %w", el.ID, err)
+		}
+		boundIDs = append(boundIDs, el.ID)
+	}
+	return boundIDs, "", nil
 }
 
 func upsertManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID uint, now time.Time) (ManagedRepoSyncResult, *models.Repository, *models.Repository) {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -678,6 +679,7 @@ func TestSyncReposFromManaged_ArchBindingExistingAndRollback(t *testing.T) {
 	}
 	mod1 := models.ArchitectureElement{Identifier: "MOD_B1", NameCn: "模块B1", NameEn: "ModB1", Type: models.ArchTypeModule, ParentID: &sub.ID}
 	mod2 := models.ArchitectureElement{Identifier: "MOD_B2", NameCn: "模块B2", NameEn: "ModB2", Type: models.ArchTypeModule, ParentID: &sub.ID}
+	grp := models.ArchitectureElement{Identifier: "GRP_B", NameCn: "功能组B", NameEn: "GrpB", Type: models.ArchTypeGroup, ParentID: &sub.ID}
 	otherRepo := models.Repository{Name: "other-repo", ProjectID: "9999", URL: "git@example.com:o/other.git", OwnerID: user.ID, IsActive: true}
 	if err := db.Create(&otherRepo).Error; err != nil {
 		t.Fatalf("create other repo: %v", err)
@@ -685,6 +687,9 @@ func TestSyncReposFromManaged_ArchBindingExistingAndRollback(t *testing.T) {
 	modOccupied := models.ArchitectureElement{Identifier: "MOD_OCC", NameCn: "已占模块", NameEn: "ModOcc", Type: models.ArchTypeModule, ParentID: &sub.ID, RepoID: &otherRepo.ID}
 	db.Create(&mod1)
 	db.Create(&mod2)
+	db.Create(&grp)
+	modUnderGrp := models.ArchitectureElement{Identifier: "MOD_UNDER_GRP", NameCn: "组内模块", NameEn: "ModUnderGrp", Type: models.ArchTypeModule, ParentID: &grp.ID}
+	db.Create(&modUnderGrp)
 	db.Create(&modOccupied)
 
 	secret := "test-secret-arch-existing"
@@ -777,9 +782,33 @@ func TestSyncReposFromManaged_ArchBindingExistingAndRollback(t *testing.T) {
 	if codeRetry != http.StatusOK || len(respRetry.Results) != 1 || respRetry.Results[0].Action != "updated" || respRetry.Results[0].BenchRepoID != benchRepoID {
 		t.Fatalf("expected idempotent retry success, code=%d resp=%+v", codeRetry, respRetry)
 	}
+
+	// 4. 父子互斥校验：功能组与下属模块不可同时绑定到同一代码仓，且事务整体回滚
+	codePC, respPC := postSync(map[string]interface{}{
+		"project_id":   "6003",
+		"name":         "repo-parent-child-conflict",
+		"url":          "git@example.com:org/repo-parent-child-conflict.git",
+		"owner_id":     user.ID,
+		"subsystem_id": sub.ID,
+		"arch_binding": map[string]interface{}{
+			"mode": "existing",
+			"bindings": []map[string]interface{}{
+				{"element_id": grp.ID},
+				{"element_id": modUnderGrp.ID},
+			},
+		},
+	})
+	if codePC != http.StatusOK || len(respPC.Results) != 1 || respPC.Results[0].Action != "error" || !strings.Contains(respPC.Results[0].Error, "父级功能组") {
+		t.Fatalf("expected parent-child conflict error, code=%d resp=%+v", codePC, respPC)
+	}
+	var cntPC int64
+	db.Model(&models.Repository{}).Where("project_id = ?", "6003").Count(&cntPC)
+	if cntPC != 0 {
+		t.Fatalf("expected repository creation rolled back on parent-child conflict, got count=%d", cntPC)
+	}
 }
 
-func TestSyncReposFromManaged_ArchBindingCreateAndRollback(t *testing.T) {
+func TestSyncReposFromManaged_ArchBindingRejectsCreateMode(t *testing.T) {
 	db := setupTestDB(t)
 	if db == nil {
 		return
@@ -792,105 +821,40 @@ func TestSyncReposFromManaged_ArchBindingCreateAndRollback(t *testing.T) {
 	db.Create(&prod)
 	sub := models.ArchitectureElement{Identifier: "SUB_C", NameCn: "子系统C", NameEn: "SubC", Type: models.ArchTypeSubsystem, ParentID: &prod.ID}
 	db.Create(&sub)
-	dupMod := models.ArchitectureElement{Identifier: "MOD_DUP", NameCn: "已存在模块", NameEn: "DupMod", Type: models.ArchTypeModule, ParentID: &sub.ID}
-	db.Create(&dupMod)
 
-	secret := "test-secret-arch-create"
+	secret := "test-secret-arch-create-rejected"
 	r := buildRepoSyncRouter(secret, false)
 	tok := makeTestJWT(t, secret, user.ID, []string{commonAuth.RolePipelineAdmin})
 
-	postSync := func(item map[string]interface{}) (int, SyncReposFromManagedResponse) {
-		b, _ := json.Marshal(map[string]interface{}{"items": []interface{}{item}})
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(b))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+tok)
-		r.ServeHTTP(w, req)
-		var out SyncReposFromManagedResponse
-		_ = json.Unmarshal(w.Body.Bytes(), &out)
-		return w.Code, out
-	}
-
-	// 1. create 模式重名冲突 -> 返回 conflict 且回滚仓库
-	codeDup, respDup := postSync(map[string]interface{}{
-		"project_id":   "7001",
-		"name":         "repo-create-dup",
-		"url":          "git@example.com:org/repo-create-dup.git",
-		"owner_id":     user.ID,
-		"subsystem_id": sub.ID,
-		"arch_binding": map[string]interface{}{
-			"mode": "create",
-			"create_spec": map[string]interface{}{
-				"parent_id":  sub.ID,
-				"type":       "module",
-				"identifier": "MOD_DUP",
-				"name_cn":    "重复模块",
-				"name_en":    "Dup Module",
+	b, _ := json.Marshal(map[string]interface{}{
+		"items": []interface{}{
+			map[string]interface{}{
+				"project_id":   "7001",
+				"name":         "repo-create-rejected",
+				"url":          "git@example.com:org/repo-create-rejected.git",
+				"owner_id":     user.ID,
+				"subsystem_id": sub.ID,
+				"arch_binding": map[string]interface{}{
+					"mode": "create",
+				},
 			},
 		},
 	})
-	if codeDup != http.StatusOK || len(respDup.Results) != 1 || respDup.Results[0].Action != "conflict" {
-		t.Fatalf("expected conflict on duplicate identifier, code=%d resp=%+v", codeDup, respDup)
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	r.ServeHTTP(w, req)
+
+	var resp SyncReposFromManagedResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if w.Code != http.StatusOK || len(resp.Results) != 1 || resp.Results[0].Action != "error" || !strings.Contains(resp.Results[0].Error, "架构元素管理") {
+		t.Fatalf("expected error rejecting create mode, code=%d resp=%+v", w.Code, resp)
 	}
+
 	var cnt int64
 	db.Model(&models.Repository{}).Where("project_id = ?", "7001").Count(&cnt)
 	if cnt != 0 {
-		t.Fatalf("expected repo rolled back on duplicate create_spec, got count=%d", cnt)
-	}
-
-	// 2. create 模式正常新建 module 并绑定
-	codeOK, respOK := postSync(map[string]interface{}{
-		"project_id":   "7002",
-		"name":         "repo-create-ok",
-		"url":          "git@example.com:org/repo-create-ok.git",
-		"owner_id":     user.ID,
-		"subsystem_id": sub.ID,
-		"arch_binding": map[string]interface{}{
-			"mode": "create",
-			"create_spec": map[string]interface{}{
-				"parent_id":    sub.ID,
-				"type":         "module",
-				"identifier":   "mod_new_auth",
-				"name_cn":      "认证新模块",
-				"name_en":      "New Auth Module",
-				"fd_code":      "fd0102",
-				"subdirectory": "./src/auth",
-				"build_dir":    "build/auth",
-				"artifacts":    "auth.so:SCH",
-			},
-		},
-	})
-	if codeOK != http.StatusOK || len(respOK.Results) != 1 || respOK.Results[0].Action != "created" || len(respOK.Results[0].BoundArchElementIDs) != 1 {
-		t.Fatalf("expected created with 1 arch element, code=%d resp=%+v", codeOK, respOK)
-	}
-
-	var createdEl models.ArchitectureElement
-	if err := db.First(&createdEl, respOK.Results[0].BoundArchElementIDs[0]).Error; err != nil {
-		t.Fatalf("load created arch element: %v", err)
-	}
-	if createdEl.Identifier != "MOD_NEW_AUTH" || createdEl.FDCode != "FD0102" || createdEl.RepoID == nil || *createdEl.RepoID != respOK.Results[0].BenchRepoID {
-		t.Fatalf("unexpected created arch element: %+v", createdEl)
-	}
-
-	// 3. create 模式重试幂等
-	codeRetry, respRetry := postSync(map[string]interface{}{
-		"project_id":   "7002",
-		"name":         "repo-create-ok",
-		"url":          "git@example.com:org/repo-create-ok.git",
-		"owner_id":     user.ID,
-		"subsystem_id": sub.ID,
-		"arch_binding": map[string]interface{}{
-			"mode": "create",
-			"create_spec": map[string]interface{}{
-				"parent_id":  sub.ID,
-				"type":       "module",
-				"identifier": "MOD_NEW_AUTH",
-				"name_cn":    "认证新模块",
-				"name_en":    "New Auth Module",
-			},
-		},
-	})
-	if codeRetry != http.StatusOK || len(respRetry.Results) != 1 || respRetry.Results[0].Action != "updated" || len(respRetry.Results[0].BoundArchElementIDs) != 1 || respRetry.Results[0].BoundArchElementIDs[0] != createdEl.ID {
-		t.Fatalf("expected idempotent retry for create mode, code=%d resp=%+v", codeRetry, respRetry)
+		t.Fatalf("expected repo rolled back when create mode rejected, got count=%d", cnt)
 	}
 }
