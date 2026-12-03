@@ -3,6 +3,7 @@ import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useToast } from '../components/Toast';
 import { Drawer, useConfirm } from '@code/common';
 import MemberSearchSelect from '../components/MemberSearchSelect';
+import MultiMemberSearchSelect from '../components/MultiMemberSearchSelect';
 import { resolveRepoWebUrl } from '../utils/urlUtils';
 import { fetchActiveModules } from '../utils/moduleLoader';
 import {
@@ -74,14 +75,33 @@ interface ArchElement {
   parent_id: number | null;
   owner_id: number | null;
   repo_id: number | null;
-  build_dir: string;
   artifacts: string;
   fd_code: string;
   subdirectory: string;
+  related_developers?: string[] | null;
+  related_developer_users?: UserItem[];
   description: string;
+  created_by?: number | null;
+  creator?: UserItem | null;
+  updated_by?: number | null;
+  updater?: UserItem | null;
+  created_at?: string;
+  updated_at?: string;
   owner?: UserItem;
   repo?: Repository;
   children?: ArchElement[];
+}
+
+function formatArchDateTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+
+function formatArchActor(u?: UserItem | null): string {
+  if (!u) return '—';
+  return `${u.name} (${u.employee_id || u.id})`;
 }
 
 function getTypeLabel(type: ArchNodeType | string): string {
@@ -124,10 +144,10 @@ function ArchitectureTab() {
     parent_id: '' as number | '',
     owner_id: '' as number | '',
     repo_id: '' as number | '',
-    build_dir: '',
     artifacts: '',
     fd_code: '',
     subdirectory: '',
+    related_developers: [] as string[],
     description: ''
   });
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -393,10 +413,10 @@ function ArchitectureTab() {
       parent_id: resolvedType === 'product' ? '' : resolvedParentId,
       owner_id: '',
       repo_id: '',
-      build_dir: '',
       artifacts: '',
       fd_code: '',
       subdirectory: '',
+      related_developers: [],
       description: ''
     });
     setDrawerMode('add');
@@ -405,6 +425,11 @@ function ArchitectureTab() {
   const openEdit = (node: ArchElement) => {
     setEditingId(node.id);
     setRepoSelectSearch('');
+    const relDevs = Array.isArray(node.related_developers)
+      ? node.related_developers
+      : (Array.isArray(node.related_developer_users)
+          ? node.related_developer_users.map(u => String(u.id))
+          : []);
     setFormData({
       identifier: node.identifier || '',
       name_cn: node.name_cn || '',
@@ -413,10 +438,10 @@ function ArchitectureTab() {
       parent_id: node.parent_id || '',
       owner_id: node.owner_id || '',
       repo_id: node.repo_id || '',
-      build_dir: node.build_dir || '',
       artifacts: node.artifacts || '',
       fd_code: node.fd_code || '',
       subdirectory: node.subdirectory || '',
+      related_developers: relDevs,
       description: node.description || ''
     });
     setDrawerMode('edit');
@@ -458,10 +483,10 @@ function ArchitectureTab() {
       parent_id: formData.type === 'product' ? null : (formData.parent_id ? Number(formData.parent_id) : null),
       owner_id: formData.owner_id ? Number(formData.owner_id) : null,
       repo_id: formData.repo_id ? Number(formData.repo_id) : null,
-      build_dir: formData.build_dir.trim(),
       artifacts: formData.artifacts.trim(),
       fd_code: formData.fd_code.trim().toUpperCase(),
       subdirectory: formData.subdirectory.trim(),
+      related_developers: formData.related_developers,
       description: formData.description.trim()
     };
 
@@ -859,12 +884,6 @@ function ArchitectureTab() {
                   })()}
                 </div>
                 <div>
-                  <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>代码构建目录</span>
-                  <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, fontFamily: 'var(--font-family-mono, monospace)' }}>
-                    {selectedNode.build_dir ? selectedNode.build_dir : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
-                  </span>
-                </div>
-                <div>
                   <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>子目录路径</span>
                   <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, fontFamily: 'var(--font-family-mono, monospace)' }}>
                     {selectedNode.subdirectory ? selectedNode.subdirectory : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
@@ -885,10 +904,44 @@ function ArchitectureTab() {
                   )}
                 </div>
                 <div style={{ gridColumn: 'span 2' }}>
+                  <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>相关开发人员</span>
+                  {selectedNode.related_developer_users && selectedNode.related_developer_users.length > 0 ? (
+                    <div className="code-arch-dev-list">
+                      {selectedNode.related_developer_users.map(dev => (
+                        <span key={dev.id} className="code-arch-dev-pill">
+                          <User size={12} />
+                          {formatArchActor(dev)}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span style={{ fontSize: '0.9rem', color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>
+                  )}
+                </div>
+                <div style={{ gridColumn: 'span 2' }}>
                   <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>功能描述</span>
                   <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', display: 'block', lineHeight: 1.5 }}>
                     {selectedNode.description || <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>暂无描述</span>}
                   </span>
+                </div>
+              </div>
+
+              <div className="code-arch-audit-meta">
+                <div className="code-arch-audit-meta-item">
+                  <span className="code-arch-audit-meta-label">创建人</span>
+                  <span className="code-arch-audit-meta-value">{formatArchActor(selectedNode.creator)}</span>
+                </div>
+                <div className="code-arch-audit-meta-item">
+                  <span className="code-arch-audit-meta-label">创建日期</span>
+                  <span className="code-arch-audit-meta-value">{formatArchDateTime(selectedNode.created_at)}</span>
+                </div>
+                <div className="code-arch-audit-meta-item">
+                  <span className="code-arch-audit-meta-label">更新人</span>
+                  <span className="code-arch-audit-meta-value">{formatArchActor(selectedNode.updater)}</span>
+                </div>
+                <div className="code-arch-audit-meta-item">
+                  <span className="code-arch-audit-meta-label">更新日期</span>
+                  <span className="code-arch-audit-meta-value">{formatArchDateTime(selectedNode.updated_at)}</span>
                 </div>
               </div>
             </div>
@@ -1307,24 +1360,23 @@ function ArchitectureTab() {
             </div>
 
             <div>
-              <label className="code-arch-field-label">代码构建目录 (Build Dir)</label>
+              <label className="code-arch-field-label">子目录路径 (Subdirectory Path)</label>
               <input
                 type="text"
-                placeholder="例如: csdrl 或 dir_a;dir_b"
-                value={formData.build_dir}
-                onChange={e => setFormData({ ...formData, build_dir: e.target.value })}
+                placeholder="例如: src/components/security"
+                value={formData.subdirectory}
+                onChange={e => setFormData({ ...formData, subdirectory: e.target.value })}
                 className="code-input w-full"
               />
             </div>
 
-            <div>
-              <label className="code-arch-field-label">子目录路径 (Subdirectory Path)</label>
-              <input
-                type="text"
-                placeholder="例如: src/components/security (留空且构建目录为单路径时自动回填)"
-                value={formData.subdirectory}
-                onChange={e => setFormData({ ...formData, subdirectory: e.target.value })}
-                className="code-input w-full"
+            <div style={{ gridColumn: 'span 2' }}>
+              <label className="code-arch-field-label">相关开发人员 (Related Developers)</label>
+              <MultiMemberSearchSelect
+                key={editingId ?? 'new'}
+                value={formData.related_developers}
+                maxSelections={50}
+                onChange={ids => setFormData({ ...formData, related_developers: ids })}
               />
             </div>
 

@@ -1,9 +1,9 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -41,7 +41,7 @@ func setupArchTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-func doArchRequest(r *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+func doArchRequestWithUser(r *gin.Engine, method, path, body string, userID *uint) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	var req *http.Request
 	if body != "" {
@@ -50,13 +50,28 @@ func doArchRequest(r *gin.Engine, method, path, body string) *httptest.ResponseR
 	} else {
 		req, _ = http.NewRequest(method, path, nil)
 	}
+	if userID != nil {
+		req.Header.Set("X-Test-User-ID", strconv.FormatUint(uint64(*userID), 10))
+	}
 	r.ServeHTTP(w, req)
 	return w
+}
+
+func doArchRequest(r *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+	return doArchRequestWithUser(r, method, path, body, nil)
 }
 
 func newArchTestRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		if raw := strings.TrimSpace(c.GetHeader("X-Test-User-ID")); raw != "" {
+			if uid, err := strconv.ParseUint(raw, 10, 64); err == nil && uid > 0 {
+				c.Set("userID", uint(uid))
+			}
+		}
+		c.Next()
+	})
 	r.Use(commonAudit.Middleware("bench"))
 	r.GET("/api/arch-elements", GetArchElements)
 	r.POST("/api/arch-elements", CreateArchElement)
@@ -305,7 +320,7 @@ func TestArchElementFourTierValidationAndUniqueness(t *testing.T) {
 	}
 }
 
-func TestArchElementMetadataValidationAndSubdirBackfill(t *testing.T) {
+func TestArchElementMetadataValidation(t *testing.T) {
 	db := setupArchTestDB(t)
 	if db == nil {
 		return
@@ -319,16 +334,16 @@ func TestArchElementMetadataValidationAndSubdirBackfill(t *testing.T) {
 	grp := models.ArchitectureElement{Identifier: "GRP_META", NameCn: "元功能组", NameEn: "Meta Grp", Type: models.ArchTypeGroup, ParentID: &sub.ID}
 	db.Create(&grp)
 
-	// 1. 单路径 build_dir 自动清洗前缀并回填 subdirectory；复合后缀 SCH,LCH 与 fd_code 通过
+	// 1. subdirectory 自动清洗 ./ 与 / 前缀；复合后缀 SCH,LCH 与 fd_code 通过
 	payload := map[string]interface{}{
-		"identifier": "MOD_SINGLE",
-		"name_cn":    "单路径模块",
-		"name_en":    "Single Path Mod",
-		"type":       "module",
-		"parent_id":  grp.ID,
-		"build_dir":  " ./services/auth/ ",
-		"artifacts":  "libauth:SCH,LCH; auth_cli:DHH; ",
-		"fd_code":    "fd0102",
+		"identifier":   "MOD_SINGLE",
+		"name_cn":      "单路径模块",
+		"name_en":      "Single Path Mod",
+		"type":         "module",
+		"parent_id":    grp.ID,
+		"subdirectory": " ./services/auth/ ",
+		"artifacts":    "libauth:SCH,LCH; auth_cli:DHH; ",
+		"fd_code":      "fd0102",
 	}
 	b, _ := json.Marshal(payload)
 	w := doArchRequest(r, "POST", "/api/arch-elements", string(b))
@@ -337,11 +352,8 @@ func TestArchElementMetadataValidationAndSubdirBackfill(t *testing.T) {
 	}
 	var modSingle models.ArchitectureElement
 	_ = json.Unmarshal(w.Body.Bytes(), &modSingle)
-	if modSingle.BuildDir != "services/auth" {
-		t.Fatalf("expected cleaned build_dir 'services/auth', got %q", modSingle.BuildDir)
-	}
 	if modSingle.Subdirectory != "services/auth" {
-		t.Fatalf("expected auto-backfilled subdirectory 'services/auth', got %q", modSingle.Subdirectory)
+		t.Fatalf("expected cleaned subdirectory 'services/auth', got %q", modSingle.Subdirectory)
 	}
 	if modSingle.Artifacts != "libauth:SCH,LCH;auth_cli:DHH" {
 		t.Fatalf("expected normalized artifacts 'libauth:SCH,LCH;auth_cli:DHH', got %q", modSingle.Artifacts)
@@ -350,30 +362,12 @@ func TestArchElementMetadataValidationAndSubdirBackfill(t *testing.T) {
 		t.Fatalf("expected uppercased fd_code 'FD0102', got %q", modSingle.FDCode)
 	}
 
-	// 2. 分号多路径 build_dir 不回填 subdirectory
-	payloadMulti := bytes.NewBufferString(`{"identifier":"MOD_MULTI","name_cn":"多路径模块","name_en":"Multi Path Mod","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"build_dir":"./dir_a; /dir_b/sub"}`)
-	reqMulti, _ := http.NewRequest("POST", "/api/arch-elements", payloadMulti)
-	reqMulti.Header.Set("Content-Type", "application/json")
-	wMulti := httptest.NewRecorder()
-	r.ServeHTTP(wMulti, reqMulti)
-	if wMulti.Code != http.StatusCreated {
-		t.Fatalf("create multi-path module failed: %d %s", wMulti.Code, wMulti.Body.String())
-	}
-	var modMulti models.ArchitectureElement
-	_ = json.Unmarshal(wMulti.Body.Bytes(), &modMulti)
-	if modMulti.BuildDir != "dir_a;dir_b/sub" {
-		t.Fatalf("expected cleaned multi build_dir 'dir_a;dir_b/sub', got %q", modMulti.BuildDir)
-	}
-	if modMulti.Subdirectory != "" {
-		t.Fatalf("expected empty subdirectory for multi-path build_dir, got %q", modMulti.Subdirectory)
-	}
-
-	// 3. 拦截非法入参：.. 路径跳转、重复后缀 SCH,SCH、非法后缀、非法 fd_code
+	// 2. 拦截非法入参：.. 路径跳转、重复后缀 SCH,SCH、非法后缀、非法 fd_code
 	badCases := []struct {
 		name string
 		body string
 	}{
-		{"traversal", `{"identifier":"M1","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"build_dir":"../secret"}`},
+		{"traversal", `{"identifier":"M1","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"subdirectory":"../secret"}`},
 		{"dup_arch", `{"identifier":"M2","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"artifacts":"app:SCH,SCH"}`},
 		{"bad_arch", `{"identifier":"M3","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"artifacts":"app:ARM64"}`},
 		{"bad_fd", `{"identifier":"M4","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"fd_code":"FD12"}`},
@@ -573,5 +567,184 @@ func TestUpdateArchElementClearNullableRelations(t *testing.T) {
 	}
 	if dbAfterPromote.Type != models.ArchTypeProduct || dbAfterPromote.ParentID != nil {
 		t.Fatalf("expected DB type=product and parent_id=NULL, got type=%q parent_id=%v", dbAfterPromote.Type, dbAfterPromote.ParentID)
+	}
+}
+
+func TestArchRelatedDevelopersAndAuditMetadata(t *testing.T) {
+	db := setupArchTestDB(t)
+	if db == nil {
+		return
+	}
+	r := newArchTestRouter()
+
+	creator := models.User{EmployeeID: "E1001", Username: "creator_u", Email: "creator@example.com", Name: "张三", IsActive: true}
+	updater := models.User{EmployeeID: "E1002", Username: "updater_u", Email: "updater@example.com", Name: "李四", IsActive: true}
+	dev1 := models.User{EmployeeID: "E2001", Username: "dev_one", Email: "dev1@example.com", Name: "王五", IsActive: true}
+	dev2 := models.User{EmployeeID: "E2002", Username: "dev_two", Email: "dev2@example.com", Name: "赵六", IsActive: true}
+	for _, u := range []*models.User{&creator, &updater, &dev1, &dev2} {
+		if err := db.Create(u).Error; err != nil {
+			t.Fatalf("create user failed: %v", err)
+		}
+	}
+
+	prod := models.ArchitectureElement{Identifier: "PROD_DEV", NameCn: "产品D", NameEn: "Prod D", Type: models.ArchTypeProduct}
+	db.Create(&prod)
+	sub := models.ArchitectureElement{Identifier: "SUB_DEV", NameCn: "子系统D", NameEn: "Sub D", Type: models.ArchTypeSubsystem, ParentID: &prod.ID}
+	db.Create(&sub)
+
+	// 1. 创建节点（携带伪造 created_by=9999 以及重复/空白相关开发人员）
+	createPayload := map[string]interface{}{
+		"identifier":         "MOD_DEV",
+		"name_cn":            "开发模块",
+		"name_en":            "Dev Module",
+		"type":               "module",
+		"parent_id":          sub.ID,
+		"created_by":         9999,
+		"related_developers": []string{strconv.Itoa(int(dev1.ID)), " ", "E2002", strconv.Itoa(int(dev1.ID))},
+	}
+	createBody, _ := json.Marshal(createPayload)
+	wCreate := doArchRequestWithUser(r, "POST", "/api/arch-elements", string(createBody), &creator.ID)
+	if wCreate.Code != http.StatusCreated {
+		t.Fatalf("create arch element failed: %d %s", wCreate.Code, wCreate.Body.String())
+	}
+	var created models.ArchitectureElement
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal created failed: %v", err)
+	}
+	if created.CreatedBy == nil || *created.CreatedBy != creator.ID {
+		t.Fatalf("expected created_by=%d (ignoring forged value), got %v", creator.ID, created.CreatedBy)
+	}
+	if created.UpdatedBy == nil || *created.UpdatedBy != creator.ID {
+		t.Fatalf("expected updated_by=%d on create, got %v", creator.ID, created.UpdatedBy)
+	}
+	if created.Creator == nil || created.Creator.Name != "张三" {
+		t.Fatalf("expected creator preloaded, got %+v", created.Creator)
+	}
+	if created.Updater == nil || created.Updater.Name != "张三" {
+		t.Fatalf("expected updater preloaded, got %+v", created.Updater)
+	}
+	if created.CreatedAt.IsZero() || created.UpdatedAt.IsZero() {
+		t.Fatalf("expected non-zero created_at and updated_at")
+	}
+	if len(created.RelatedDeveloperUsers) != 2 || created.RelatedDeveloperUsers[0].ID != dev1.ID || created.RelatedDeveloperUsers[1].ID != dev2.ID {
+		t.Fatalf("expected ordered deduplicated related_developer_users [dev1, dev2], got %+v", created.RelatedDeveloperUsers)
+	}
+
+	// 2. 列表接口同样返回 creator / updater / related_developer_users
+	wList := doArchRequest(r, "GET", "/api/arch-elements", "")
+	if wList.Code != http.StatusOK {
+		t.Fatalf("list failed: %d %s", wList.Code, wList.Body.String())
+	}
+	var listed []models.ArchitectureElement
+	if err := json.Unmarshal(wList.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("unmarshal list failed: %v", err)
+	}
+	var listedMod *models.ArchitectureElement
+	for i := range listed {
+		if listed[i].ID == created.ID {
+			listedMod = &listed[i]
+			break
+		}
+	}
+	if listedMod == nil || listedMod.Creator == nil || len(listedMod.RelatedDeveloperUsers) != 2 {
+		t.Fatalf("expected listed element to include creator and 2 related_developer_users, got %+v", listedMod)
+	}
+
+	// 3. 非法格式（非数组）与超限（>50人）返回 400
+	wBadFormat := doArchRequestWithUser(r, "POST", "/api/arch-elements",
+		fmt.Sprintf(`{"identifier":"MOD_BAD","name_cn":"坏模块","name_en":"Bad","type":"module","parent_id":%d,"related_developers":"not-an-array"}`, sub.ID),
+		&creator.ID,
+	)
+	if wBadFormat.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-array related_developers, got %d %s", wBadFormat.Code, wBadFormat.Body.String())
+	}
+	tooMany := make([]string, 51)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("U%03d", i+1)
+	}
+	tooManyRaw, _ := json.Marshal(map[string]interface{}{
+		"identifier":         "MOD_LIMIT",
+		"name_cn":            "超限模块",
+		"name_en":            "Limit",
+		"type":               "module",
+		"parent_id":          sub.ID,
+		"related_developers": tooMany,
+	})
+	wTooMany := doArchRequestWithUser(r, "POST", "/api/arch-elements", string(tooManyRaw), &creator.ID)
+	if wTooMany.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >50 related_developers, got %d %s", wTooMany.Code, wTooMany.Body.String())
+	}
+
+	// 4. 另一用户更新节点，并清空 related_developers -> 保留 created_by，更新 updated_by 与 updated_at
+	time.Sleep(15 * time.Millisecond)
+	patchPath := "/api/arch-elements/" + strconv.Itoa(int(created.ID))
+	wUpdate := doArchRequestWithUser(r, "PATCH", patchPath, `{"name_cn":"开发模块V2","related_developers":[]}`, &updater.ID)
+	if wUpdate.Code != http.StatusOK {
+		t.Fatalf("update failed: %d %s", wUpdate.Code, wUpdate.Body.String())
+	}
+	var updated models.ArchitectureElement
+	if err := json.Unmarshal(wUpdate.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("unmarshal update failed: %v", err)
+	}
+	if updated.CreatedBy == nil || *updated.CreatedBy != creator.ID {
+		t.Fatalf("expected created_by unchanged (%d), got %v", creator.ID, updated.CreatedBy)
+	}
+	if updated.UpdatedBy == nil || *updated.UpdatedBy != updater.ID {
+		t.Fatalf("expected updated_by=%d, got %v", updater.ID, updated.UpdatedBy)
+	}
+	if updated.Updater == nil || updated.Updater.Name != "李四" {
+		t.Fatalf("expected updater preloaded as 李四, got %+v", updated.Updater)
+	}
+	if updated.UpdatedAt.Before(created.UpdatedAt) {
+		t.Fatalf("expected updated_at >= created.UpdatedAt")
+	}
+	if len(updated.RelatedDeveloperUsers) != 0 {
+		t.Fatalf("expected related_developer_users cleared, got %+v", updated.RelatedDeveloperUsers)
+	}
+}
+
+func TestEnsureDefaultProductAndMigrate_BackfillsSubdirectoryFromLegacyBuildDir(t *testing.T) {
+	db := setupArchTestDB(t)
+	if db == nil {
+		return
+	}
+
+	if err := db.Exec(`ALTER TABLE architecture_elements ADD COLUMN build_dir varchar(255) DEFAULT ''`).Error; err != nil {
+		t.Fatalf("add legacy build_dir column failed: %v", err)
+	}
+
+	prod := models.ArchitectureElement{Identifier: "PROD_MIG", NameCn: "迁移产品", NameEn: "Mig Prod", Type: models.ArchTypeProduct}
+	db.Create(&prod)
+	sub := models.ArchitectureElement{Identifier: "SUB_MIG", NameCn: "迁移子系统", NameEn: "Mig Sub", Type: models.ArchTypeSubsystem, ParentID: &prod.ID}
+	db.Create(&sub)
+
+	mSingle := models.ArchitectureElement{Identifier: "M_SINGLE", NameCn: "单路径", NameEn: "Single", Type: models.ArchTypeModule, ParentID: &sub.ID}
+	mMulti := models.ArchitectureElement{Identifier: "M_MULTI", NameCn: "多路径", NameEn: "Multi", Type: models.ArchTypeModule, ParentID: &sub.ID}
+	mExisting := models.ArchitectureElement{Identifier: "M_EXIST", NameCn: "已有路径", NameEn: "Exist", Type: models.ArchTypeModule, ParentID: &sub.ID, Subdirectory: "custom/dir"}
+	db.Create(&mSingle)
+	db.Create(&mMulti)
+	db.Create(&mExisting)
+
+	db.Exec(`UPDATE architecture_elements SET build_dir = ? WHERE id = ?`, "services/legacy", mSingle.ID)
+	db.Exec(`UPDATE architecture_elements SET build_dir = ? WHERE id = ?`, "dir_a;dir_b", mMulti.ID)
+	db.Exec(`UPDATE architecture_elements SET build_dir = ? WHERE id = ?`, "services/other", mExisting.ID)
+
+	if err := database.EnsureDefaultProductAndMigrate(db); err != nil {
+		t.Fatalf("EnsureDefaultProductAndMigrate failed: %v", err)
+	}
+
+	var rSingle, rMulti, rExisting models.ArchitectureElement
+	db.First(&rSingle, mSingle.ID)
+	db.First(&rMulti, mMulti.ID)
+	db.First(&rExisting, mExisting.ID)
+
+	if rSingle.Subdirectory != "services/legacy" {
+		t.Fatalf("expected single legacy build_dir backfilled to subdirectory, got %q", rSingle.Subdirectory)
+	}
+	if rMulti.Subdirectory != "" {
+		t.Fatalf("expected multi-path legacy build_dir NOT backfilled, got %q", rMulti.Subdirectory)
+	}
+	if rExisting.Subdirectory != "custom/dir" {
+		t.Fatalf("expected existing subdirectory preserved, got %q", rExisting.Subdirectory)
 	}
 }

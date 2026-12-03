@@ -8,12 +8,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"code-bench/database"
 	"code-bench/models"
 	commonAudit "code-common/backend/audit"
+	commonAuth "code-common/backend/auth"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -75,27 +78,179 @@ func cleanRelPathSegment(seg string) (string, error) {
 	return strings.TrimSuffix(s, "/"), nil
 }
 
-func normalizeAndValidateBuildDir(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil
+const maxRelatedDevelopers = 50
+
+func extractCurrentUserID(c *gin.Context) *uint {
+	if c == nil {
+		return nil
 	}
-	parts := strings.Split(raw, ";")
-	cleaned := make([]string, 0, len(parts))
-	for _, p := range parts {
-		seg, err := cleanRelPathSegment(p)
-		if err != nil {
-			return "", fmt.Errorf("代码构建目录不允许包含 '..' 路径跳转")
+	if uc := commonAuth.GetUserContext(c); uc != nil && uc.UserID > 0 {
+		id := uc.UserID
+		return &id
+	}
+	raw, exists := c.Get("userID")
+	if !exists || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case uint:
+		if v > 0 {
+			return &v
 		}
-		if seg != "" {
-			cleaned = append(cleaned, seg)
+	case int:
+		if v > 0 {
+			id := uint(v)
+			return &id
+		}
+	case int64:
+		if v > 0 {
+			id := uint(v)
+			return &id
+		}
+	case float64:
+		if v > 0 {
+			id := uint(v)
+			return &id
 		}
 	}
-	result := strings.Join(cleaned, ";")
-	if len(result) > 255 {
-		return "", fmt.Errorf("代码构建目录总长度不能超过 255 个字符")
+	return nil
+}
+
+func normalizeRelatedDevelopersList(list []string) (datatypes.JSON, error) {
+	if len(list) == 0 {
+		return nil, nil
 	}
-	return result, nil
+	seen := make(map[string]bool, len(list))
+	deduped := make([]string, 0, len(list))
+	for _, item := range list {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		deduped = append(deduped, trimmed)
+		if len(deduped) > maxRelatedDevelopers {
+			return nil, fmt.Errorf("相关开发人员最多不能超过 %d 人", maxRelatedDevelopers)
+		}
+	}
+	if len(deduped) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(deduped)
+	if err != nil {
+		return nil, fmt.Errorf("相关开发人员序列化失败: %w", err)
+	}
+	return datatypes.JSON(raw), nil
+}
+
+func normalizeRelatedDevelopersJSON(raw datatypes.JSON) (datatypes.JSON, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var list []string
+	if err := json.Unmarshal(trimmed, &list); err != nil {
+		return nil, fmt.Errorf("相关开发人员格式非法，应为字符串数组")
+	}
+	return normalizeRelatedDevelopersList(list)
+}
+
+func populateRelatedDeveloperUsers(db *gorm.DB, elements []models.ArchitectureElement) {
+	if db == nil || len(elements) == 0 {
+		return
+	}
+	parsedKeys := make([][]string, len(elements))
+	var numericIDs []uint
+	var empIDs []string
+	seenNumeric := make(map[uint]bool)
+	seenEmp := make(map[string]bool)
+
+	for idx, el := range elements {
+		trimmed := bytes.TrimSpace(el.RelatedDevelopers)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		var keys []string
+		if err := json.Unmarshal(trimmed, &keys); err != nil || len(keys) == 0 {
+			continue
+		}
+		parsedKeys[idx] = keys
+		for _, k := range keys {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			if num, err := strconv.ParseUint(k, 10, 64); err == nil && num > 0 {
+				uid := uint(num)
+				if !seenNumeric[uid] {
+					seenNumeric[uid] = true
+					numericIDs = append(numericIDs, uid)
+				}
+			}
+			if !seenEmp[k] {
+				seenEmp[k] = true
+				empIDs = append(empIDs, k)
+			}
+		}
+	}
+
+	if len(numericIDs) == 0 && len(empIDs) == 0 {
+		return
+	}
+
+	var users []models.User
+	q := db.Model(&models.User{})
+	switch {
+	case len(numericIDs) > 0 && len(empIDs) > 0:
+		q = q.Where("id IN ? OR employee_id IN ?", numericIDs, empIDs)
+	case len(numericIDs) > 0:
+		q = q.Where("id IN ?", numericIDs)
+	default:
+		q = q.Where("employee_id IN ?", empIDs)
+	}
+	if err := q.Find(&users).Error; err != nil {
+		return
+	}
+
+	byID := make(map[string]models.User, len(users))
+	byEmp := make(map[string]models.User, len(users))
+	for _, u := range users {
+		byID[strconv.FormatUint(uint64(u.ID), 10)] = u
+		if u.EmployeeID != "" {
+			byEmp[u.EmployeeID] = u
+		}
+	}
+
+	for idx := range elements {
+		keys := parsedKeys[idx]
+		if len(keys) == 0 {
+			continue
+		}
+		matched := make([]models.User, 0, len(keys))
+		addedID := make(map[uint]bool, len(keys))
+		for _, rawKey := range keys {
+			k := strings.TrimSpace(rawKey)
+			if k == "" {
+				continue
+			}
+			var found models.User
+			ok := false
+			if u, exists := byID[k]; exists {
+				found = u
+				ok = true
+			} else if u, exists := byEmp[k]; exists {
+				found = u
+				ok = true
+			}
+			if ok && !addedID[found.ID] {
+				addedID[found.ID] = true
+				matched = append(matched, found)
+			}
+		}
+		if len(matched) > 0 {
+			elements[idx].RelatedDeveloperUsers = matched
+		}
+	}
 }
 
 func normalizeSubdirField(raw string) (string, error) {
@@ -344,10 +499,11 @@ func validateArchUniqueness(db *gorm.DB, excludeID uint, nodeType string, identi
 // GetArchElements returns all architecture elements
 func GetArchElements(c *gin.Context) {
 	var elements []models.ArchitectureElement
-	if err := database.DB.Preload("Repo").Preload("Owner").Order("id ASC").Find(&elements).Error; err != nil {
+	if err := database.DB.Preload("Repo").Preload("Owner").Preload("Creator").Preload("Updater").Order("id ASC").Find(&elements).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch architecture elements: " + err.Error()})
 		return
 	}
+	populateRelatedDeveloperUsers(database.DB, elements)
 	c.JSON(http.StatusOK, elements)
 }
 
@@ -386,13 +542,6 @@ func CreateArchElement(c *gin.Context) {
 		return
 	}
 
-	buildDir, err := normalizeAndValidateBuildDir(element.BuildDir)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	element.BuildDir = buildDir
-
 	artifacts, err := normalizeAndValidateArtifacts(element.Artifacts)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -412,10 +561,18 @@ func CreateArchElement(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if element.Type == models.ArchTypeModule && subdir == "" && element.BuildDir != "" && !strings.Contains(element.BuildDir, ";") {
-		subdir = element.BuildDir
-	}
 	element.Subdirectory = subdir
+
+	relatedDevs, err := normalizeRelatedDevelopersJSON(element.RelatedDevelopers)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	element.RelatedDevelopers = relatedDevs
+
+	actorID := extractCurrentUserID(c)
+	element.CreatedBy = actorID
+	element.UpdatedBy = actorID
 
 	if err := validateArchHierarchy(database.DB, 0, element.Type, element.ParentID); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -448,10 +605,13 @@ func CreateArchElement(c *gin.Context) {
 		return
 	}
 
-	if err := database.DB.Preload("Repo").Preload("Owner").First(&element, element.ID).Error; err != nil {
+	if err := database.DB.Preload("Repo").Preload("Owner").Preload("Creator").Preload("Updater").First(&element, element.ID).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "获取新增架构元素失败: " + err.Error()})
 		return
 	}
+	elems := []models.ArchitectureElement{element}
+	populateRelatedDeveloperUsers(database.DB, elems)
+	element = elems[0]
 
 	commonAudit.SetAuditContext(c, "arch", "create", models.AuditLevelP1,
 		fmt.Sprintf("创建了架构元素: %s [%s]", element.NameCn, element.Identifier),
@@ -471,25 +631,25 @@ func UpdateArchElement(c *gin.Context) {
 	}
 
 	var element models.ArchitectureElement
-	if err := database.DB.Preload("Repo").Preload("Owner").First(&element, id).Error; err != nil {
+	if err := database.DB.Preload("Repo").Preload("Owner").Preload("Creator").Preload("Updater").First(&element, id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "架构元素不存在"})
 		return
 	}
 	before := element
 
 	var input struct {
-		Identifier   *string      `json:"identifier"`
-		NameCn       *string      `json:"name_cn"`
-		NameEn       *string      `json:"name_en"`
-		Type         *string      `json:"type"`
-		ParentID     optionalUint `json:"parent_id"`
-		OwnerID      optionalUint `json:"owner_id"`
-		RepoID       optionalUint `json:"repo_id"`
-		BuildDir     *string      `json:"build_dir"`
-		Artifacts    *string      `json:"artifacts"`
-		FDCode       *string      `json:"fd_code"`
-		Subdirectory *string      `json:"subdirectory"`
-		Description  *string      `json:"description"`
+		Identifier        *string      `json:"identifier"`
+		NameCn            *string      `json:"name_cn"`
+		NameEn            *string      `json:"name_en"`
+		Type              *string      `json:"type"`
+		ParentID          optionalUint `json:"parent_id"`
+		OwnerID           optionalUint `json:"owner_id"`
+		RepoID            optionalUint `json:"repo_id"`
+		Artifacts         *string      `json:"artifacts"`
+		FDCode            *string      `json:"fd_code"`
+		Subdirectory      *string      `json:"subdirectory"`
+		RelatedDevelopers *[]string    `json:"related_developers"`
+		Description       *string      `json:"description"`
 	}
 
 	if err := c.ShouldBindJSON(&input); err != nil {
@@ -501,9 +661,6 @@ func UpdateArchElement(c *gin.Context) {
 	targetIdentifier := element.Identifier
 	targetType := element.Type
 	targetParentID := element.ParentID
-	targetBuildDir := element.BuildDir
-	targetSubdir := element.Subdirectory
-	explicitlyClearedSubdir := false
 
 	if input.Identifier != nil {
 		cleanedID := strings.ToUpper(strings.TrimSpace(*input.Identifier))
@@ -590,15 +747,6 @@ func UpdateArchElement(c *gin.Context) {
 			updates["repo_id"] = newRepoID
 		}
 	}
-	if input.BuildDir != nil {
-		bd, err := normalizeAndValidateBuildDir(*input.BuildDir)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		targetBuildDir = bd
-		updates["build_dir"] = bd
-	}
 	if input.Artifacts != nil {
 		art, err := normalizeAndValidateArtifacts(*input.Artifacts)
 		if err != nil {
@@ -621,20 +769,29 @@ func UpdateArchElement(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		if sd == "" && element.Subdirectory != "" {
-			explicitlyClearedSubdir = true
-		}
-		targetSubdir = sd
 		updates["subdirectory"] = sd
 	}
-	if targetType == models.ArchTypeModule && targetSubdir == "" && !explicitlyClearedSubdir && targetBuildDir != "" && !strings.Contains(targetBuildDir, ";") {
-		updates["subdirectory"] = targetBuildDir
+	if input.RelatedDevelopers != nil {
+		relJSON, err := normalizeRelatedDevelopersList(*input.RelatedDevelopers)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if len(relJSON) == 0 {
+			updates["related_developers"] = nil
+		} else {
+			updates["related_developers"] = relJSON
+		}
 	}
 	if input.Description != nil {
 		updates["description"] = strings.TrimSpace(*input.Description)
 	}
 
 	if len(updates) > 0 {
+		if actorID := extractCurrentUserID(c); actorID != nil {
+			updates["updated_by"] = *actorID
+		}
+		updates["updated_at"] = time.Now()
 		err = database.DB.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Model(&models.ArchitectureElement{}).Where("id = ?", element.ID).Updates(updates).Error; err != nil {
 				return err
@@ -655,10 +812,13 @@ func UpdateArchElement(c *gin.Context) {
 	}
 
 	var updated models.ArchitectureElement
-	if err := database.DB.Preload("Repo").Preload("Owner").First(&updated, id).Error; err != nil {
+	if err := database.DB.Preload("Repo").Preload("Owner").Preload("Creator").Preload("Updater").First(&updated, id).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "获取更新后的架构元素失败: " + err.Error()})
 		return
 	}
+	updatedElems := []models.ArchitectureElement{updated}
+	populateRelatedDeveloperUsers(database.DB, updatedElems)
+	updated = updatedElems[0]
 
 	commonAudit.SetAuditContext(c, "arch", "update", models.AuditLevelP1,
 		fmt.Sprintf("修改了架构元素: %s [%s]", updated.NameCn, updated.Identifier),

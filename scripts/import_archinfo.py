@@ -34,7 +34,7 @@ COL_FM = "FM模块名称"
 COL_DESC = "FM功能职责"
 COL_REPO_PATH = "代码仓项目完整路径"
 COL_PROJECT_ID = "代码仓Project ID"
-COL_BUILD_DIR = "代码目录"
+COL_CODE_DIR = "代码目录"
 COL_ARTIFACTS = "构建产物"
 COL_FD = "所属FD"
 
@@ -199,7 +199,7 @@ def clean_rel_segment(seg: str) -> Tuple[str, Optional[str]]:
     return s.rstrip("/"), None
 
 
-def normalize_build_dir(raw: str) -> Tuple[str, Optional[str]]:
+def normalize_code_dir(raw: str) -> Tuple[str, Optional[str]]:
     raw = (raw or "").strip()
     if not raw:
         return "", None
@@ -256,7 +256,7 @@ def clean_and_triage_rows(raw_rows: List[Dict[str, str]]) -> Tuple[List[Dict[str
         desc = row.get(COL_DESC, "").strip()
         repo_path = row.get(COL_REPO_PATH, "").strip().strip("/")
         project_id = row.get(COL_PROJECT_ID, "").strip()
-        build_dir_raw = row.get(COL_BUILD_DIR, "").strip()
+        code_dir_raw = row.get(COL_CODE_DIR, "").strip()
         artifacts_raw = row.get(COL_ARTIFACTS, "").strip()
         fd_raw = row.get(COL_FD, "").strip()
 
@@ -274,13 +274,13 @@ def clean_and_triage_rows(raw_rows: List[Dict[str, str]]) -> Tuple[List[Dict[str
             if val and not IDENTIFIER_RE.match(upper_val):
                 reasons.append(f"{field_name}标识格式非法({val})")
 
-        for field_name, val in ((COL_BUILD_DIR, build_dir_raw), (COL_ARTIFACTS, artifacts_raw)):
+        for field_name, val in ((COL_CODE_DIR, code_dir_raw), (COL_ARTIFACTS, artifacts_raw)):
             if "tbd" in val.lower():
                 reasons.append(f"{field_name}含tbd占位符")
 
-        build_dir, bd_err = normalize_build_dir(build_dir_raw)
-        if bd_err:
-            reasons.append(bd_err)
+        code_dir, cd_err = normalize_code_dir(code_dir_raw)
+        if cd_err:
+            reasons.append(cd_err)
 
         artifacts, art_err = normalize_artifacts(artifacts_raw)
         if art_err:
@@ -299,13 +299,13 @@ def clean_and_triage_rows(raw_rows: List[Dict[str, str]]) -> Tuple[List[Dict[str
                 COL_FM: fm_raw,
                 COL_REPO_PATH: repo_path,
                 COL_PROJECT_ID: project_id,
-                COL_BUILD_DIR: build_dir_raw,
+                COL_CODE_DIR: code_dir_raw,
                 COL_ARTIFACTS: artifacts_raw,
                 COL_FD: fd_raw,
             })
             continue
 
-        subdir = build_dir if (build_dir and ";" not in build_dir) else ""
+        subdir = code_dir if (code_dir and ";" not in code_dir) else ""
         valid_rows.append({
             "row_num": row_num,
             "ss": ss_raw.upper(),
@@ -314,7 +314,6 @@ def clean_and_triage_rows(raw_rows: List[Dict[str, str]]) -> Tuple[List[Dict[str
             "description": desc,
             "repo_path": repo_path,
             "project_id": project_id,
-            "build_dir": build_dir,
             "subdirectory": subdir,
             "artifacts": artifacts,
             "fd_code": fd_code,
@@ -326,7 +325,7 @@ def clean_and_triage_rows(raw_rows: List[Dict[str, str]]) -> Tuple[List[Dict[str
 def write_pending_csv(path: str, pending_rows: List[Dict[str, str]]) -> None:
     fieldnames = [
         "row_num", "reason", COL_SS, COL_FG, COL_FM,
-        COL_REPO_PATH, COL_PROJECT_ID, COL_BUILD_DIR, COL_ARTIFACTS, COL_FD,
+        COL_REPO_PATH, COL_PROJECT_ID, COL_CODE_DIR, COL_ARTIFACTS, COL_FD,
     ]
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -689,7 +688,6 @@ def run_import(
             "type": "module",
             "parent_id": fg_id,
             "repo_id": repo_id if (repo_id is not None and repo_id > 0) else None,
-            "build_dir": r["build_dir"],
             "subdirectory": r["subdirectory"],
             "artifacts": r["artifacts"],
             "fd_code": r["fd_code"],
@@ -702,7 +700,7 @@ def run_import(
         upsert_arch(
             existing_fm,
             fm_payload,
-            ("parent_id", "repo_id", "build_dir", "subdirectory", "artifacts", "fd_code", "description"),
+            ("parent_id", "repo_id", "subdirectory", "artifacts", "fd_code", "description"),
         )
 
     return stats

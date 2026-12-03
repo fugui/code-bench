@@ -130,6 +130,15 @@ func EnsureDefaultProductAndMigrate(db *gorm.DB) error {
 			}
 		}
 
+		// 兼容历史库：若仍存在旧列 build_dir，则将单路径非空值迁移回填至空 subdirectory
+		if tx.Migrator().HasColumn(&models.ArchitectureElement{}, "build_dir") {
+			if err := tx.Exec(
+				"UPDATE architecture_elements SET subdirectory = build_dir WHERE (subdirectory IS NULL OR subdirectory = '') AND build_dir IS NOT NULL AND build_dir != '' AND build_dir NOT LIKE '%;%'",
+			).Error; err != nil {
+				return err
+			}
+		}
+
 		var pendingRepos []models.Repository
 		if err := tx.Where("subsystem_id IS NULL AND service_group != ''").Find(&pendingRepos).Error; err != nil {
 			return err

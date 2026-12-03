@@ -13,6 +13,7 @@
 | :--- | :--- | :--- |
 | **v1.0** | 2026-12-01 | 初稿提案（`Proposed`）：提出引入 `product` 第四层级、扩展 `build_dir`/`artifacts`/`fd_code` 三字段及 `archinfo.xlsx` 六阶段导入方案。 |
 | **v1.1** | 2026-12-01 | **合入架构评审三项决议定稿（`Accepted`）**：1. 系统自动初始化「产品 A」收拢全部存量子系统（取消无父级过渡态）；2. 确立子系统**分产品唯一、跨产品允许重名**契约，在共享表 `repositories` 引入权威外键 `subsystem_id` 消除字符串消歧失效；3. 纳管 `code-shield` 进入本期联动范围，全平台统一实施「先选产品/系统、再级联选子系统」两级筛选增强。 |
+| **v1.2** | 2026-12-03 | **现网字段对齐修订**：移除与既有 `subdirectory` 语义重复的冗余 `build_dir`（代码构建目录）字段（启动迁移自动将存量单路径 `build_dir` 回填至空 `subdirectory`）；并为 `ArchitectureElement` 补充 `related_developers`（相关开发人员）、`created_by`（创建人）、`updated_by`（更新人）及页面创建/更新日期展示。 |
 
 ---
 

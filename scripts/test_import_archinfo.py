@@ -257,14 +257,14 @@ class ImportArchinfoTest(unittest.TestCase):
                 self.assertEqual(len(state.elements), 5)  # 1 product + 1 ss + 1 fg + 2 fm
 
                 mod_login = next(e for e in state.elements if e["identifier"] == "MOD_LOGIN")
-                self.assertEqual(mod_login["build_dir"], "services/login")
+                self.assertNotIn("build_dir", mod_login)
                 self.assertEqual(mod_login["subdirectory"], "services/login")
                 self.assertEqual(mod_login["artifacts"], "liblogin:SCH,LCH;login_cli:DHH")
                 self.assertEqual(mod_login["fd_code"], "FD0102")
                 self.assertEqual(mod_login["repo_id"], 1)
 
                 mod_multi = next(e for e in state.elements if e["identifier"] == "MOD_MULTI")
-                self.assertEqual(mod_multi["build_dir"], "dir_a;dir_b/sub")
+                self.assertNotIn("build_dir", mod_multi)
                 self.assertEqual(mod_multi["subdirectory"], "")
 
                 # 3. 二次重跑 apply：100% 幂等，0 创建 0 修改

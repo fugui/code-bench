@@ -6,7 +6,6 @@ export interface RepoArchBindingItem {
   type: string;
   fd_code?: string;
   subdirectory?: string;
-  build_dir?: string;
   full_path: string;
 }
 
@@ -64,10 +63,10 @@ export interface ArchElementItem {
   parent_id: number | null;
   owner_id: number | null;
   repo_id: number | null;
-  build_dir: string;
   artifacts: string;
   fd_code: string;
   subdirectory: string;
+  related_developers?: string[] | null;
   description: string;
 }
 

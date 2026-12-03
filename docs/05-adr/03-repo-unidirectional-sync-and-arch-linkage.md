@@ -97,7 +97,7 @@ flowchart LR
    - **主键稳定性**：同步始终执行 **Upsert**（命中则原地 `UPDATE`，未命中才 `INSERT`），**严禁删后重建**，保证 `repositories.id` 永久稳定。
 2. **架构与代码仓的两层正交关系**：
    - **归属层（子系统级）**：`repositories.subsystem_id -> architecture_elements(type='subsystem')`（同时维护快照 `service_group = elem.identifier`），表达“该代码仓归属哪个产品下的哪个子系统”。
-   - **落地层（功能组/模块级）**：`architecture_elements.repo_id -> repositories.id`（配合 `subdirectory` 与 `build_dir`），表达“该架构节点的代码落在哪个代码仓的哪个目录”，天然支持 Monorepo 一仓挂多模块、跨子系统代码复用。
+   - **落地层（功能组/模块级）**：`architecture_elements.repo_id -> repositories.id`（配合 `subdirectory`），表达“该架构节点的代码落在哪个代码仓的哪个目录”，天然支持 Monorepo 一仓挂多模块、跨子系统代码复用。
 
 ---
 
@@ -267,7 +267,7 @@ sequenceDiagram
    - 多选工具栏支持「批量纳管至 Bench」「批量取消纳管」「批量指派子系统/部门/负责人」。
 4. **管控抽屉新增第 3 个 Tab：`台账与架构`**：
    - 展示对应 CodeBench 台账信息（含只读直达链接）；
-   - 展示挂载在本仓的所有架构元素清单（名称、路径、类型、FD 编码、`subdirectory`、`build_dir`）；
+   - 展示挂载在本仓的所有架构元素清单（名称、路径、类型、FD 编码、`subdirectory`）；
    - 提供「快捷绑定已有模块」与「在此子系统下新建并绑定模块」表单（调用 `code-bench` `/api/arch-elements` 接口完成写入，要求当前用户具备架构编辑权限或在无权限时提示跳转）。
 5. **支持深链进入**：识别 `?repo_id=<managed_id>&tab=links|branches|acl`，自动定位分组/过滤该仓并打开管控抽屉定位到指定 Tab。
 

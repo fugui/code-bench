@@ -42,7 +42,6 @@ type RepoArchBinding struct {
 	ParentID     *uint  `json:"parent_id,omitempty"`
 	FDCode       string `json:"fd_code,omitempty"`
 	Subdirectory string `json:"subdirectory,omitempty"`
-	BuildDir     string `json:"build_dir,omitempty"`
 	FullPath     string `json:"full_path,omitempty"`
 }
 
@@ -74,24 +73,29 @@ type Repository struct {
 }
 
 type ArchitectureElement struct {
-	ID           uint                 `gorm:"primaryKey" json:"id"`
-	Identifier   string               `gorm:"not null" json:"identifier"`
-	NameCn       string               `gorm:"not null" json:"name_cn"`
-	NameEn       string               `gorm:"not null" json:"name_en"`
-	Type         string               `gorm:"not null" json:"type"` // "product" | "subsystem" | "group" | "module"
-	ParentID     *uint                `json:"parent_id"`
-	Parent       *ArchitectureElement `gorm:"foreignKey:ParentID" json:"parent,omitempty"`
-	OwnerID      *uint                `json:"owner_id"`
-	Owner        *User                `gorm:"foreignKey:OwnerID" json:"owner,omitempty"`
-	RepoID       *uint                `json:"repo_id"`
-	Repo         *Repository          `gorm:"foreignKey:RepoID" json:"repo,omitempty"`
-	BuildDir     string               `gorm:"size:255;default:''" json:"build_dir"`  // 代码构建目录（已清洗 ./ 与 / 前缀）
-	Artifacts    string               `gorm:"type:text;default:''" json:"artifacts"` // 构建产物列表（分号分隔 name:ARCH）
-	FDCode       string               `gorm:"size:10;default:''" json:"fd_code"`     // 所属职能域编码（如 FD0102）
-	Subdirectory string               `gorm:"default:''" json:"subdirectory"`
-	Description  string               `gorm:"default:''" json:"description"`
-	CreatedAt    time.Time            `json:"created_at"`
-	UpdatedAt    time.Time            `json:"updated_at"`
+	ID                    uint                 `gorm:"primaryKey" json:"id"`
+	Identifier            string               `gorm:"not null" json:"identifier"`
+	NameCn                string               `gorm:"not null" json:"name_cn"`
+	NameEn                string               `gorm:"not null" json:"name_en"`
+	Type                  string               `gorm:"not null" json:"type"` // "product" | "subsystem" | "group" | "module"
+	ParentID              *uint                `json:"parent_id"`
+	Parent                *ArchitectureElement `gorm:"foreignKey:ParentID" json:"parent,omitempty"`
+	OwnerID               *uint                `json:"owner_id"`
+	Owner                 *User                `gorm:"foreignKey:OwnerID" json:"owner,omitempty"`
+	RepoID                *uint                `json:"repo_id"`
+	Repo                  *Repository          `gorm:"foreignKey:RepoID" json:"repo,omitempty"`
+	Artifacts             string               `gorm:"type:text;default:''" json:"artifacts"` // 构建产物列表（分号分隔 name:ARCH）
+	FDCode                string               `gorm:"size:10;default:''" json:"fd_code"`     // 所属职能域编码（如 FD0102）
+	Subdirectory          string               `gorm:"default:''" json:"subdirectory"`
+	RelatedDevelopers     datatypes.JSON       `json:"related_developers"`
+	RelatedDeveloperUsers []User               `gorm:"-" json:"related_developer_users,omitempty"`
+	Description           string               `gorm:"default:''" json:"description"`
+	CreatedBy             *uint                `gorm:"index" json:"created_by"`
+	Creator               *User                `gorm:"foreignKey:CreatedBy" json:"creator,omitempty"`
+	UpdatedBy             *uint                `gorm:"index" json:"updated_by"`
+	Updater               *User                `gorm:"foreignKey:UpdatedBy" json:"updater,omitempty"`
+	CreatedAt             time.Time            `json:"created_at"`
+	UpdatedAt             time.Time            `json:"updated_at"`
 }
 
 type Feedback struct {

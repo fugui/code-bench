@@ -24,7 +24,6 @@ const maxSyncBatchSize = 200
 type ManagedRepoExistingArchBind struct {
 	ElementID    uint   `json:"element_id"`
 	Subdirectory string `json:"subdirectory,omitempty"`
-	BuildDir     string `json:"build_dir,omitempty"`
 }
 
 // ManagedRepoArchBindingInput 表示代码仓单向同步携带的架构元素绑定指令（仅支持已有节点）。
@@ -170,7 +169,7 @@ func syncSingleManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID ui
 			return fmt.Errorf("%s", res.Error)
 		}
 
-		boundIDs, bindAction, bindErr := applyArchBindingTx(tx, afterRepo.ID, item.ArchBinding)
+		boundIDs, bindAction, bindErr := applyArchBindingTx(tx, afterRepo.ID, item.ArchBinding, actorID, now)
 		if bindErr != nil {
 			finalRes = ManagedRepoSyncResult{
 				ProjectID: res.ProjectID,
@@ -203,7 +202,7 @@ type archBindingTarget struct {
 	updates map[string]interface{}
 }
 
-func applyArchBindingTx(tx *gorm.DB, benchRepoID uint, binding *ManagedRepoArchBindingInput) ([]uint, string, error) {
+func applyArchBindingTx(tx *gorm.DB, benchRepoID uint, binding *ManagedRepoArchBindingInput, actorID uint, now time.Time) ([]uint, string, error) {
 	if binding == nil {
 		return nil, "", nil
 	}
@@ -239,7 +238,11 @@ func applyArchBindingTx(tx *gorm.DB, benchRepoID uint, binding *ManagedRepoArchB
 		}
 
 		updates := map[string]interface{}{
-			"repo_id": benchRepoID,
+			"repo_id":    benchRepoID,
+			"updated_at": now,
+		}
+		if actorID > 0 {
+			updates["updated_by"] = actorID
 		}
 		if strings.TrimSpace(b.Subdirectory) != "" {
 			subdir, err := normalizeSubdirField(b.Subdirectory)
@@ -247,13 +250,6 @@ func applyArchBindingTx(tx *gorm.DB, benchRepoID uint, binding *ManagedRepoArchB
 				return nil, "error", err
 			}
 			updates["subdirectory"] = subdir
-		}
-		if strings.TrimSpace(b.BuildDir) != "" {
-			buildDir, err := normalizeAndValidateBuildDir(b.BuildDir)
-			if err != nil {
-				return nil, "error", err
-			}
-			updates["build_dir"] = buildDir
 		}
 
 		selectedMap[el.ID] = el
@@ -731,7 +727,6 @@ func populateRepoArchModules(db *gorm.DB, repos []models.Repository) error {
 			ParentID:     el.ParentID,
 			FDCode:       el.FDCode,
 			Subdirectory: el.Subdirectory,
-			BuildDir:     el.BuildDir,
 			FullPath:     buildFullPath(el.ID),
 		})
 	}

@@ -1442,7 +1442,7 @@ function Repositories() {
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
                         <span style={{ fontSize: 13, fontWeight: 600 }}>{m.full_path}</span>
                         <span style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
-                          标识: {m.identifier}{m.fd_code ? ` · ${m.fd_code}` : ''}{m.subdirectory ? ` · 子目录: ${m.subdirectory}` : ''}{m.build_dir ? ` · 构建: ${m.build_dir}` : ''}
+                          标识: {m.identifier}{m.fd_code ? ` · ${m.fd_code}` : ''}{m.subdirectory ? ` · 子目录: ${m.subdirectory}` : ''}
                         </span>
                       </div>
                       <button
@@ -1492,7 +1492,6 @@ function Repositories() {
                       <span>标识: {m.identifier}</span>
                       {m.fd_code && <span>FD: {m.fd_code}</span>}
                       {m.subdirectory && <span>子目录: {m.subdirectory}</span>}
-                      {m.build_dir && <span>构建目录: {m.build_dir}</span>}
                     </div>
                   </div>
                   <button

@@ -594,7 +594,6 @@ func TestGetRepos_SyncFiltersAndArchModules(t *testing.T) {
 		ParentID:     &grpID,
 		RepoID:       &r1ID,
 		Subdirectory: "pkg/rpc",
-		BuildDir:     "pkg/rpc",
 		FDCode:       "FD0102",
 	}
 	db.Create(&mod)
@@ -741,8 +740,8 @@ func TestSyncReposFromManaged_ArchBindingExistingAndRollback(t *testing.T) {
 		"arch_binding": map[string]interface{}{
 			"mode": "existing",
 			"bindings": []map[string]interface{}{
-				{"element_id": mod1.ID, "subdirectory": "./pkg/m1/", "build_dir": "build/m1"},
-				{"element_id": mod2.ID, "subdirectory": "pkg/m2", "build_dir": "build/m2"},
+				{"element_id": mod1.ID, "subdirectory": "./pkg/m1/"},
+				{"element_id": mod2.ID, "subdirectory": "pkg/m2"},
 			},
 		},
 	})
@@ -757,7 +756,7 @@ func TestSyncReposFromManaged_ArchBindingExistingAndRollback(t *testing.T) {
 	var updatedM1, updatedM2 models.ArchitectureElement
 	db.First(&updatedM1, mod1.ID)
 	db.First(&updatedM2, mod2.ID)
-	if updatedM1.RepoID == nil || *updatedM1.RepoID != benchRepoID || updatedM1.Subdirectory != "pkg/m1" || updatedM1.BuildDir != "build/m1" {
+	if updatedM1.RepoID == nil || *updatedM1.RepoID != benchRepoID || updatedM1.Subdirectory != "pkg/m1" {
 		t.Fatalf("unexpected mod1 after bind: %+v", updatedM1)
 	}
 	if updatedM2.RepoID == nil || *updatedM2.RepoID != benchRepoID || updatedM2.Subdirectory != "pkg/m2" {
@@ -774,8 +773,8 @@ func TestSyncReposFromManaged_ArchBindingExistingAndRollback(t *testing.T) {
 		"arch_binding": map[string]interface{}{
 			"mode": "existing",
 			"bindings": []map[string]interface{}{
-				{"element_id": mod1.ID, "subdirectory": "pkg/m1", "build_dir": "build/m1"},
-				{"element_id": mod2.ID, "subdirectory": "pkg/m2", "build_dir": "build/m2"},
+				{"element_id": mod1.ID, "subdirectory": "pkg/m1"},
+				{"element_id": mod2.ID, "subdirectory": "pkg/m2"},
 			},
 		},
 	})

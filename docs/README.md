@@ -44,7 +44,7 @@ code-bench/docs/
 ### 3. `05-adr/`（架构决策记录 ADR）
 * **面向读者**：平台架构师、主数据与下游子系统研发负责人。
 * **核心内容**：
-  * [ADR-01: 架构元素四级层级演进（引入产品/系统层）与工程构建/职能域元数据扩展](./05-adr/01-arch-element-product-tier-and-metadata-extension.md)（`Accepted`）：明确 `product`（产品/系统）严格四级演进与「产品 A」自动收拢、跨产品同名子系统下的 `repositories.subsystem_id` 外键消歧、`build_dir` / `artifacts` / `fd_code` 元数据扩展、`archinfo.xlsx` 六阶段幂等导入，以及 `code-bench` / `code-shield` / `code-archdoc` / `code-pipeline` 全平台「先选产品、再选子系统」两级级联筛选方案。
+  * [ADR-01: 架构元素四级层级演进（引入产品/系统层）与工程构建/职能域元数据扩展](./05-adr/01-arch-element-product-tier-and-metadata-extension.md)（`Accepted`）：明确 `product`（产品/系统）严格四级演进与「产品 A」自动收拢、跨产品同名子系统下的 `repositories.subsystem_id` 外键消歧、`artifacts` / `fd_code` / `related_developers` / `created_by` / `updated_by` 元数据扩展（统一收口使用 `subdirectory` 表达代码子目录，移除冗余 `build_dir`）、`archinfo.xlsx` 六阶段幂等导入，以及 `code-bench` / `code-shield` / `code-archdoc` / `code-pipeline` 全平台「先选产品、再选子系统」两级级联筛选方案。
   * [ADR-02: 部门表树化（支持多级部门）与 iData 组织人事自动同步](./05-adr/02-department-tree-and-idata-sync.md)（`Accepted`）：规划部门表邻接树化（`dept_code`/`parent_id`/`id_path`/`dept_path`）、SSO 登录驱动的 iData 多级部门与负责人自动同步、全工作区去多头 DDL 收口，以及存量 5 表平滑迁移方案；配套任务分解见 [02-department-tree-tasks.md](./05-adr/02-department-tree-tasks.md)。
   * [ADR-03: 代码仓单向治理流（`code-pipeline -> code-bench`）与三端架构关联联动](./05-adr/03-repo-unidirectional-sync-and-arch-linkage.md)（`Accepted`）：确立 `Git 托管平台 -> code-pipeline -> code-bench -> 下游消费方` 严格单向流与零反向依赖原则，规划服务端内部 Upsert API 同步、M-0 存量基线双模式回迁、`code-bench` 修订权限收口与超管兜底，以及被管大盘 / 代码仓台账 / 架构元素树三端关联展示与互操作闭环；配套任务分解见 [03-repo-unidirectional-sync-tasks.md](./05-adr/03-repo-unidirectional-sync-tasks.md)。
 
