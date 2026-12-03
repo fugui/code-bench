@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -14,6 +16,28 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+// optionalUint 区分 JSON 请求中“字段未传入”、“显式传 null（清空）”与“传入非空 uint”三种状态。
+type optionalUint struct {
+	Set   bool
+	Value *uint
+}
+
+// UnmarshalJSON 解析可空无符号整数并记录字段是否显式出现。
+func (o *optionalUint) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var v uint
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	o.Value = &v
+	return nil
+}
 
 var (
 	archIdentifierRegex = regexp.MustCompile(`^[A-Z0-9_-]+$`)
@@ -454,18 +478,18 @@ func UpdateArchElement(c *gin.Context) {
 	before := element
 
 	var input struct {
-		Identifier   *string `json:"identifier"`
-		NameCn       *string `json:"name_cn"`
-		NameEn       *string `json:"name_en"`
-		Type         *string `json:"type"`
-		ParentID     **uint  `json:"parent_id"`
-		OwnerID      **uint  `json:"owner_id"`
-		RepoID       **uint  `json:"repo_id"`
-		BuildDir     *string `json:"build_dir"`
-		Artifacts    *string `json:"artifacts"`
-		FDCode       *string `json:"fd_code"`
-		Subdirectory *string `json:"subdirectory"`
-		Description  *string `json:"description"`
+		Identifier   *string      `json:"identifier"`
+		NameCn       *string      `json:"name_cn"`
+		NameEn       *string      `json:"name_en"`
+		Type         *string      `json:"type"`
+		ParentID     optionalUint `json:"parent_id"`
+		OwnerID      optionalUint `json:"owner_id"`
+		RepoID       optionalUint `json:"repo_id"`
+		BuildDir     *string      `json:"build_dir"`
+		Artifacts    *string      `json:"artifacts"`
+		FDCode       *string      `json:"fd_code"`
+		Subdirectory *string      `json:"subdirectory"`
+		Description  *string      `json:"description"`
 	}
 
 	if err := c.ShouldBindJSON(&input); err != nil {
@@ -519,12 +543,12 @@ func UpdateArchElement(c *gin.Context) {
 		targetType = trimmed
 		updates["type"] = trimmed
 	}
-	if input.ParentID != nil {
-		if *input.ParentID == nil {
+	if input.ParentID.Set {
+		if input.ParentID.Value == nil {
 			targetParentID = nil
 			updates["parent_id"] = nil
 		} else {
-			newParentID := **input.ParentID
+			newParentID := *input.ParentID.Value
 			targetParentID = &newParentID
 			updates["parent_id"] = newParentID
 		}
@@ -540,11 +564,11 @@ func UpdateArchElement(c *gin.Context) {
 		return
 	}
 
-	if input.OwnerID != nil {
-		if *input.OwnerID == nil {
+	if input.OwnerID.Set {
+		if input.OwnerID.Value == nil {
 			updates["owner_id"] = nil
 		} else {
-			newOwnerID := **input.OwnerID
+			newOwnerID := *input.OwnerID.Value
 			var owner models.User
 			if err := database.DB.First(&owner, newOwnerID).Error; err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "所选责任人不存在"})
@@ -553,11 +577,11 @@ func UpdateArchElement(c *gin.Context) {
 			updates["owner_id"] = newOwnerID
 		}
 	}
-	if input.RepoID != nil {
-		if *input.RepoID == nil {
+	if input.RepoID.Set {
+		if input.RepoID.Value == nil {
 			updates["repo_id"] = nil
 		} else {
-			newRepoID := **input.RepoID
+			newRepoID := *input.RepoID.Value
 			var repo models.Repository
 			if err := database.DB.First(&repo, newRepoID).Error; err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "关联代码仓不存在"})
@@ -612,7 +636,7 @@ func UpdateArchElement(c *gin.Context) {
 
 	if len(updates) > 0 {
 		err = database.DB.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Model(&element).Updates(updates).Error; err != nil {
+			if err := tx.Model(&models.ArchitectureElement{}).Where("id = ?", element.ID).Updates(updates).Error; err != nil {
 				return err
 			}
 			if before.Type == models.ArchTypeSubsystem && targetType == models.ArchTypeSubsystem && targetIdentifier != before.Identifier {
@@ -630,17 +654,18 @@ func UpdateArchElement(c *gin.Context) {
 		}
 	}
 
-	if err := database.DB.Preload("Repo").Preload("Owner").First(&element, id).Error; err != nil {
+	var updated models.ArchitectureElement
+	if err := database.DB.Preload("Repo").Preload("Owner").First(&updated, id).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "获取更新后的架构元素失败: " + err.Error()})
 		return
 	}
 
 	commonAudit.SetAuditContext(c, "arch", "update", models.AuditLevelP1,
-		fmt.Sprintf("修改了架构元素: %s [%s]", element.NameCn, element.Identifier),
-		"architecture_element", fmt.Sprintf("%d", element.ID), element.NameCn,
-		before, element)
+		fmt.Sprintf("修改了架构元素: %s [%s]", updated.NameCn, updated.Identifier),
+		"architecture_element", fmt.Sprintf("%d", updated.ID), updated.NameCn,
+		before, updated)
 
-	c.JSON(http.StatusOK, element)
+	c.JSON(http.StatusOK, updated)
 }
 
 // DeleteArchElement deletes an architecture element

@@ -385,3 +385,193 @@ func TestArchElementMetadataValidationAndSubdirBackfill(t *testing.T) {
 		}
 	}
 }
+
+func TestOptionalUintUnmarshalJSON(t *testing.T) {
+	type payload struct {
+		RepoID optionalUint `json:"repo_id"`
+	}
+
+	var omitted payload
+	if err := json.Unmarshal([]byte(`{}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted failed: %v", err)
+	}
+	if omitted.RepoID.Set || omitted.RepoID.Value != nil {
+		t.Fatalf("expected Set=false, Value=nil for omitted field, got Set=%v Value=%v", omitted.RepoID.Set, omitted.RepoID.Value)
+	}
+
+	var explicitNull payload
+	if err := json.Unmarshal([]byte(`{"repo_id": null}`), &explicitNull); err != nil {
+		t.Fatalf("unmarshal explicit null failed: %v", err)
+	}
+	if !explicitNull.RepoID.Set || explicitNull.RepoID.Value != nil {
+		t.Fatalf("expected Set=true, Value=nil for explicit null, got Set=%v Value=%v", explicitNull.RepoID.Set, explicitNull.RepoID.Value)
+	}
+
+	var positive payload
+	if err := json.Unmarshal([]byte(`{"repo_id": 42}`), &positive); err != nil {
+		t.Fatalf("unmarshal positive uint failed: %v", err)
+	}
+	if !positive.RepoID.Set || positive.RepoID.Value == nil || *positive.RepoID.Value != 42 {
+		t.Fatalf("expected Set=true, Value=42, got Set=%v Value=%v", positive.RepoID.Set, positive.RepoID.Value)
+	}
+
+	for _, raw := range []string{`{"repo_id": "abc"}`, `{"repo_id": -1}`} {
+		var invalid payload
+		if err := json.Unmarshal([]byte(raw), &invalid); err == nil {
+			t.Fatalf("expected error for invalid input %s, got nil", raw)
+		}
+	}
+}
+
+func TestUpdateArchElementClearNullableRelations(t *testing.T) {
+	db := setupArchTestDB(t)
+	if db == nil {
+		return
+	}
+	r := newArchTestRouter()
+
+	owner := models.User{
+		EmployeeID: "E9001",
+		Username:   "arch_owner",
+		Email:      "arch_owner@example.com",
+		Name:       "架构负责人",
+		IsActive:   true,
+	}
+	if err := db.Create(&owner).Error; err != nil {
+		t.Fatalf("create owner failed: %v", err)
+	}
+
+	repo := models.Repository{
+		Name:     "sandbox-payment-wechat",
+		URL:      "ssh://git@example.com/pay/sandbox-payment-wechat.git",
+		OwnerID:  owner.ID,
+		IsActive: true,
+	}
+	if err := db.Create(&repo).Error; err != nil {
+		t.Fatalf("create repo failed: %v", err)
+	}
+
+	prod := models.ArchitectureElement{
+		Identifier: "PROD_CLEAR",
+		NameCn:     "产品A",
+		NameEn:     "Product A",
+		Type:       models.ArchTypeProduct,
+	}
+	if err := db.Create(&prod).Error; err != nil {
+		t.Fatalf("create product failed: %v", err)
+	}
+
+	sub := models.ArchitectureElement{
+		Identifier: "MC",
+		NameCn:     "机器控制",
+		NameEn:     "Machine Controller",
+		Type:       models.ArchTypeSubsystem,
+		ParentID:   &prod.ID,
+		OwnerID:    &owner.ID,
+		RepoID:     &repo.ID,
+	}
+	if err := db.Create(&sub).Error; err != nil {
+		t.Fatalf("create subsystem failed: %v", err)
+	}
+	subPath := "/api/arch-elements/" + strconv.Itoa(int(sub.ID))
+
+	// 1. 仅更新 name_cn（省略 repo_id/owner_id/parent_id），原关联必须保持不变
+	wPartial := doArchRequest(r, "PATCH", subPath, `{"name_cn":"机器控制-更新"}`)
+	if wPartial.Code != http.StatusOK {
+		t.Fatalf("partial update failed: %d %s", wPartial.Code, wPartial.Body.String())
+	}
+	var partialResp models.ArchitectureElement
+	if err := json.Unmarshal(wPartial.Body.Bytes(), &partialResp); err != nil {
+		t.Fatalf("unmarshal partial response failed: %v", err)
+	}
+	if partialResp.RepoID == nil || *partialResp.RepoID != repo.ID {
+		t.Fatalf("expected repo_id preserved as %d, got %v", repo.ID, partialResp.RepoID)
+	}
+	if partialResp.OwnerID == nil || *partialResp.OwnerID != owner.ID {
+		t.Fatalf("expected owner_id preserved as %d, got %v", owner.ID, partialResp.OwnerID)
+	}
+	if partialResp.ParentID == nil || *partialResp.ParentID != prod.ID {
+		t.Fatalf("expected parent_id preserved as %d, got %v", prod.ID, partialResp.ParentID)
+	}
+
+	// 2. 显式传 repo_id: null，必须清空数据库 repo_id 并返回 repo_id=null 与 repo=null，且不影响 owner_id
+	wClearRepo := doArchRequest(r, "PATCH", subPath, `{"repo_id": null}`)
+	if wClearRepo.Code != http.StatusOK {
+		t.Fatalf("clear repo_id failed: %d %s", wClearRepo.Code, wClearRepo.Body.String())
+	}
+	var clearRepoResp models.ArchitectureElement
+	if err := json.Unmarshal(wClearRepo.Body.Bytes(), &clearRepoResp); err != nil {
+		t.Fatalf("unmarshal clear repo response failed: %v", err)
+	}
+	if clearRepoResp.RepoID != nil || clearRepoResp.Repo != nil {
+		t.Fatalf("expected repo_id and repo cleared in response, got repo_id=%v repo=%v", clearRepoResp.RepoID, clearRepoResp.Repo)
+	}
+	if clearRepoResp.OwnerID == nil || *clearRepoResp.OwnerID != owner.ID {
+		t.Fatalf("expected owner_id untouched as %d, got %v", owner.ID, clearRepoResp.OwnerID)
+	}
+	var dbAfterClearRepo models.ArchitectureElement
+	if err := db.First(&dbAfterClearRepo, sub.ID).Error; err != nil {
+		t.Fatalf("reload after clear repo failed: %v", err)
+	}
+	if dbAfterClearRepo.RepoID != nil {
+		t.Fatalf("expected DB repo_id NULL, got %v", *dbAfterClearRepo.RepoID)
+	}
+
+	// 3. 显式传 owner_id: null，必须清空数据库 owner_id 并返回 owner_id=null 与 owner=null
+	wClearOwner := doArchRequest(r, "PATCH", subPath, `{"owner_id": null}`)
+	if wClearOwner.Code != http.StatusOK {
+		t.Fatalf("clear owner_id failed: %d %s", wClearOwner.Code, wClearOwner.Body.String())
+	}
+	var clearOwnerResp models.ArchitectureElement
+	if err := json.Unmarshal(wClearOwner.Body.Bytes(), &clearOwnerResp); err != nil {
+		t.Fatalf("unmarshal clear owner response failed: %v", err)
+	}
+	if clearOwnerResp.OwnerID != nil || clearOwnerResp.Owner != nil {
+		t.Fatalf("expected owner_id and owner cleared in response, got owner_id=%v owner=%v", clearOwnerResp.OwnerID, clearOwnerResp.Owner)
+	}
+	var dbAfterClearOwner models.ArchitectureElement
+	if err := db.First(&dbAfterClearOwner, sub.ID).Error; err != nil {
+		t.Fatalf("reload after clear owner failed: %v", err)
+	}
+	if dbAfterClearOwner.OwnerID != nil {
+		t.Fatalf("expected DB owner_id NULL, got %v", *dbAfterClearOwner.OwnerID)
+	}
+
+	// 4. 重新绑定存在的 repo_id 成功，绑定不存在的 repo_id 返回 400
+	wRebindRepo := doArchRequest(r, "PATCH", subPath, `{"repo_id": `+strconv.Itoa(int(repo.ID))+`}`)
+	if wRebindRepo.Code != http.StatusOK {
+		t.Fatalf("rebind repo_id failed: %d %s", wRebindRepo.Code, wRebindRepo.Body.String())
+	}
+	var rebindResp models.ArchitectureElement
+	if err := json.Unmarshal(wRebindRepo.Body.Bytes(), &rebindResp); err != nil {
+		t.Fatalf("unmarshal rebind response failed: %v", err)
+	}
+	if rebindResp.RepoID == nil || *rebindResp.RepoID != repo.ID || rebindResp.Repo == nil || rebindResp.Repo.ID != repo.ID {
+		t.Fatalf("expected rebind repo_id=%d and repo loaded, got repo_id=%v repo=%v", repo.ID, rebindResp.RepoID, rebindResp.Repo)
+	}
+
+	wBadRepo := doArchRequest(r, "PATCH", subPath, `{"repo_id": 999999}`)
+	if wBadRepo.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-existent repo_id, got %d %s", wBadRepo.Code, wBadRepo.Body.String())
+	}
+
+	// 5. 无子节点的子系统可清空 parent_id 并转为顶层产品
+	wPromote := doArchRequest(r, "PATCH", subPath, `{"type":"product","parent_id":null}`)
+	if wPromote.Code != http.StatusOK {
+		t.Fatalf("promote subsystem to product failed: %d %s", wPromote.Code, wPromote.Body.String())
+	}
+	var promoteResp models.ArchitectureElement
+	if err := json.Unmarshal(wPromote.Body.Bytes(), &promoteResp); err != nil {
+		t.Fatalf("unmarshal promote response failed: %v", err)
+	}
+	if promoteResp.Type != models.ArchTypeProduct || promoteResp.ParentID != nil {
+		t.Fatalf("expected promoted product with parent_id=nil, got type=%q parent_id=%v", promoteResp.Type, promoteResp.ParentID)
+	}
+	var dbAfterPromote models.ArchitectureElement
+	if err := db.First(&dbAfterPromote, sub.ID).Error; err != nil {
+		t.Fatalf("reload after promote failed: %v", err)
+	}
+	if dbAfterPromote.Type != models.ArchTypeProduct || dbAfterPromote.ParentID != nil {
+		t.Fatalf("expected DB type=product and parent_id=NULL, got type=%q parent_id=%v", dbAfterPromote.Type, dbAfterPromote.ParentID)
+	}
+}
