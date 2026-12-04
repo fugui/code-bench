@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"code-common/backend/depttree"
@@ -114,6 +115,8 @@ func syncDepartmentWithWait(timeout time.Duration, fn func()) bool {
 	}
 }
 
+var deptChainWriteMu sync.Mutex
+
 // syncDepartmentFromOrgAuth SSO 登录成功后自动同步用户部门（兼容既有调用入口）。
 func syncDepartmentFromOrgAuth(userID uint, employeeID, uniqueID, email string) {
 	if _, err := syncUserDepartmentWithConfig(database.DB, models.AppConfig.Auth.OrgAuth, userID, employeeID, uniqueID, email, false); err != nil {
@@ -122,6 +125,17 @@ func syncDepartmentFromOrgAuth(userID uint, employeeID, uniqueID, email string) 
 }
 
 func syncUserDepartmentWithConfig(
+	db *gorm.DB,
+	cfg models.OrgAuthConfig,
+	userID uint,
+	employeeID, uniqueID, email string,
+	force bool,
+) (*OrgSyncResult, error) {
+	return syncUserDepartmentWithContext(context.Background(), db, cfg, userID, employeeID, uniqueID, email, force)
+}
+
+func syncUserDepartmentWithContext(
+	parentCtx context.Context,
 	db *gorm.DB,
 	cfg models.OrgAuthConfig,
 	userID uint,
@@ -161,7 +175,11 @@ func syncUserDepartmentWithConfig(
 	if timeout <= 0 {
 		timeout = 35 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	parentBase := parentCtx
+	if parentBase == nil {
+		parentBase = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentBase, timeout)
 	defer cancel()
 
 	auditName := user.Name
@@ -178,6 +196,26 @@ func syncUserDepartmentWithConfig(
 		log.Printf("[OrgAuth] iData query failed for %s=%s: %v", idField, idValue, err)
 		writeOrgAuthAudit(userID, auditName, "iData 查询失败: "+err.Error())
 		return nil, err
+	}
+	if len(result.Records) == 0 && idField == "person_mail" {
+		if empNum := extractEmployeeNumber(employeeID); empNum != "" {
+			if fallbackRes, fbErr := client.QueryPerson(ctx, "employee_number", empNum); fbErr == nil && len(fallbackRes.Records) > 0 {
+				result = fallbackRes
+				idField, idValue = "employee_number", empNum
+			} else if fbErr != nil {
+				log.Printf("[OrgAuth] iData fallback query employee_number=%s failed: %v", empNum, fbErr)
+			}
+		}
+	}
+	if len(result.Records) == 0 && idField != "uid" {
+		if w3 := extractW3Account(employeeID); w3 != "" {
+			if fallbackRes, fbErr := client.QueryPerson(ctx, "uid", w3); fbErr == nil && len(fallbackRes.Records) > 0 {
+				result = fallbackRes
+				idField, idValue = "uid", w3
+			} else if fbErr != nil {
+				log.Printf("[OrgAuth] iData fallback query uid=%s failed: %v", w3, fbErr)
+			}
+		}
 	}
 	if len(result.Records) == 0 {
 		log.Printf("[OrgAuth] iData returned no records for %s=%s traceId=%s", idField, idValue, result.TraceID)
@@ -203,12 +241,18 @@ func syncUserDepartmentWithConfig(
 	now := time.Now()
 	var leafDept *models.Department
 	var truncated bool
-	if err := db.Transaction(func(tx *gorm.DB) error {
-		var txErr error
-		leafDept, truncated, txErr = upsertDepartmentChainTx(tx, chain, now)
-		return txErr
-	}); err != nil {
-		return nil, fmt.Errorf("upsert department chain: %w", err)
+	var txErr error
+	func() {
+		deptChainWriteMu.Lock()
+		defer deptChainWriteMu.Unlock()
+		txErr = db.Transaction(func(tx *gorm.DB) error {
+			var innerErr error
+			leafDept, truncated, innerErr = upsertDepartmentChainTx(tx, chain, now)
+			return innerErr
+		})
+	}()
+	if txErr != nil {
+		return nil, fmt.Errorf("upsert department chain: %w", txErr)
 	}
 
 	oldDeptPath := user.DeptPath
@@ -619,7 +663,7 @@ func SyncUserDepartment(c *gin.Context) {
 	if user.UniqueID != nil {
 		uniqueID = *user.UniqueID
 	}
-	result, err := syncUserDepartmentWithConfig(database.DB, cfg, user.ID, user.EmployeeID, uniqueID, user.Email, true)
+	result, err := syncUserDepartmentWithContext(c.Request.Context(), database.DB, cfg, user.ID, user.EmployeeID, uniqueID, user.Email, true)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "iData 同步失败: " + err.Error()})
 		return
@@ -636,4 +680,222 @@ func SyncUserDepartment(c *gin.Context) {
 		"user":   reloaded,
 		"result": result,
 	})
+}
+
+const (
+	batchOrgSyncMaxUsers          = 200
+	batchOrgSyncDefaultStaleHours = 24
+	batchOrgSyncWorkers           = 5
+)
+
+// BatchOrgSyncRequest 批量触发用户 iData 部门同步入参。
+type BatchOrgSyncRequest struct {
+	UserIDs         []uint `json:"user_ids"`
+	Force           bool   `json:"force"`
+	StaleAfterHours int    `json:"stale_after_hours"`
+}
+
+// BatchOrgSyncItemResult 单用户的批量部门同步结果。
+type BatchOrgSyncItemResult struct {
+	UserID        uint   `json:"user_id"`
+	Synced        bool   `json:"synced"`
+	Skipped       bool   `json:"skipped,omitempty"`
+	SkippedReason string `json:"skipped_reason,omitempty"`
+	DepartmentID  *uint  `json:"department_id,omitempty"`
+	NewDeptPath   string `json:"new_dept_path,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+// BatchOrgSyncResponse 批量部门同步聚合响应。
+type BatchOrgSyncResponse struct {
+	Enabled bool                     `json:"enabled"`
+	Total   int                      `json:"total"`
+	Synced  int                      `json:"synced"`
+	Skipped int                      `json:"skipped"`
+	Failed  int                      `json:"failed"`
+	Results []BatchOrgSyncItemResult `json:"results,omitempty"`
+}
+
+func batchSyncUserDepartmentsWithConfig(
+	ctx context.Context,
+	db *gorm.DB,
+	cfg models.OrgAuthConfig,
+	req BatchOrgSyncRequest,
+) *BatchOrgSyncResponse {
+	uniqueIDs := make([]uint, 0, len(req.UserIDs))
+	seen := make(map[uint]struct{}, len(req.UserIDs))
+	for _, id := range req.UserIDs {
+		if id == 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+
+	if !cfg.Enabled {
+		return &BatchOrgSyncResponse{
+			Enabled: false,
+			Total:   len(uniqueIDs),
+			Skipped: len(uniqueIDs),
+		}
+	}
+	if len(uniqueIDs) == 0 || db == nil {
+		return &BatchOrgSyncResponse{Enabled: true}
+	}
+
+	var users []models.User
+	if err := db.WithContext(ctx).Where("id IN ?", uniqueIDs).Find(&users).Error; err != nil {
+		results := make([]BatchOrgSyncItemResult, len(uniqueIDs))
+		for i, uid := range uniqueIDs {
+			results[i] = BatchOrgSyncItemResult{UserID: uid, Error: err.Error()}
+		}
+		return &BatchOrgSyncResponse{
+			Enabled: true,
+			Total:   len(uniqueIDs),
+			Failed:  len(uniqueIDs),
+			Results: results,
+		}
+	}
+
+	userMap := make(map[uint]models.User, len(users))
+	for _, u := range users {
+		userMap[u.ID] = u
+	}
+
+	staleHours := req.StaleAfterHours
+	if staleHours <= 0 {
+		staleHours = batchOrgSyncDefaultStaleHours
+	}
+	cutoff := time.Now().Add(-time.Duration(staleHours) * time.Hour)
+
+	type syncTask struct {
+		idx  int
+		user models.User
+	}
+	results := make([]BatchOrgSyncItemResult, len(uniqueIDs))
+	tasks := make([]syncTask, 0, len(uniqueIDs))
+
+	for i, uid := range uniqueIDs {
+		u, exists := userMap[uid]
+		if !exists {
+			results[i] = BatchOrgSyncItemResult{
+				UserID:        uid,
+				Skipped:       true,
+				SkippedReason: "user_not_found",
+			}
+			continue
+		}
+		if !req.Force &&
+			u.DepartmentID != nil && *u.DepartmentID > 0 &&
+			u.DeptSyncedAt != nil && u.DeptSyncedAt.After(cutoff) {
+			results[i] = BatchOrgSyncItemResult{
+				UserID:        uid,
+				Skipped:       true,
+				SkippedReason: "fresh_department",
+				DepartmentID:  u.DepartmentID,
+				NewDeptPath:   u.DeptPath,
+			}
+			continue
+		}
+		tasks = append(tasks, syncTask{idx: i, user: u})
+	}
+
+	if len(tasks) > 0 {
+		workerCount := batchOrgSyncWorkers
+		if len(tasks) < workerCount {
+			workerCount = len(tasks)
+		}
+		taskCh := make(chan syncTask, len(tasks))
+		for _, t := range tasks {
+			taskCh <- t
+		}
+		close(taskCh)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workerCount; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for t := range taskCh {
+					func(task syncTask) {
+						defer func() {
+							if r := recover(); r != nil {
+								results[task.idx] = BatchOrgSyncItemResult{
+									UserID: task.user.ID,
+									Error:  fmt.Sprintf("panic: %v", r),
+								}
+							}
+						}()
+						uniqueID := ""
+						if task.user.UniqueID != nil {
+							uniqueID = *task.user.UniqueID
+						}
+						res, syncErr := syncUserDepartmentWithContext(ctx, db, cfg, task.user.ID, task.user.EmployeeID, uniqueID, task.user.Email, true)
+						if syncErr != nil {
+							results[task.idx] = BatchOrgSyncItemResult{
+								UserID: task.user.ID,
+								Error:  syncErr.Error(),
+							}
+							return
+						}
+						if res != nil && res.Synced {
+							results[task.idx] = BatchOrgSyncItemResult{
+								UserID:       task.user.ID,
+								Synced:       true,
+								DepartmentID: res.DepartmentID,
+								NewDeptPath:  res.NewDeptPath,
+							}
+							return
+						}
+						reason := "skipped"
+						if res != nil && res.SkippedReason != "" {
+							reason = res.SkippedReason
+						}
+						results[task.idx] = BatchOrgSyncItemResult{
+							UserID:        task.user.ID,
+							Skipped:       true,
+							SkippedReason: reason,
+						}
+					}(t)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	resp := &BatchOrgSyncResponse{
+		Enabled: true,
+		Total:   len(uniqueIDs),
+		Results: results,
+	}
+	for _, r := range results {
+		switch {
+		case r.Error != "":
+			resp.Failed++
+		case r.Synced:
+			resp.Synced++
+		default:
+			resp.Skipped++
+		}
+	}
+	return resp
+}
+
+// BatchSyncUserDepartments 批量触发用户 iData 部门同步（POST /api/users/sync-departments，支持 bench_admin / pipeline_admin）。
+func BatchSyncUserDepartments(c *gin.Context) {
+	var req BatchOrgSyncRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数无效: " + err.Error()})
+		return
+	}
+	if len(req.UserIDs) > batchOrgSyncMaxUsers {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("单次最多支持 %d 个用户", batchOrgSyncMaxUsers)})
+		return
+	}
+
+	resp := batchSyncUserDepartmentsWithConfig(c.Request.Context(), database.DB, models.AppConfig.Auth.OrgAuth, req)
+	c.JSON(http.StatusOK, resp)
 }

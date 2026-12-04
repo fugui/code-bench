@@ -98,6 +98,24 @@ func TestExtractEmployeeNumberAndResolveIdentity(t *testing.T) {
 	if field != "person_mail" || val != "a@b.com" {
 		t.Errorf("expected person_mail=a@b.com, got %s=%s", field, val)
 	}
+
+	// Star / w3 账号格式兼容校验
+	if got := extractEmployeeNumber("f00025639"); got != "00025639" {
+		t.Errorf("expected '00025639' for w3 account, got %q", got)
+	}
+	if got := extractEmployeeNumber("X00017108"); got != "00017108" {
+		t.Errorf("expected '00017108' for uppercase w3 account, got %q", got)
+	}
+	if got := extractEmployeeNumber("a123"); got != "" {
+		t.Errorf("expected empty for short alpha-numeric 'a123', got %q", got)
+	}
+	if got := extractW3Account("f00025639"); got != "f00025639" {
+		t.Errorf("expected 'f00025639' from extractW3Account, got %q", got)
+	}
+	field, val = resolveOrgAuthIdentity("unique_id", "f00025639", "", "f00025639@sunlit-cn.com")
+	if field != "employee_number" || val != "00025639" {
+		t.Errorf("expected employee_number=00025639 for Star account fallback, got %s=%s", field, val)
+	}
 }
 
 func TestIdataClient_QueryPerson(t *testing.T) {

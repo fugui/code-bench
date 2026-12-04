@@ -361,7 +361,7 @@ func firstHeader(h http.Header, names ...string) string {
 
 // ── SSO 登录时的部门自动同步 ─────────────────────────────────────────────
 
-// extractEmployeeNumber 从 SSO cn 字段值（如 "fugui 00025639"）中提取末尾的纯数字工号。
+// extractEmployeeNumber 从 SSO cn 字段值（如 "fugui 00025639"）或 Star/w3 账号（如 "f00025639"）中提取末尾的纯数字工号。
 // 若本身就是纯数字则原样返回；无法提取时返回空串。
 func extractEmployeeNumber(cnValue string) string {
 	fields := strings.Fields(strings.TrimSpace(cnValue))
@@ -369,12 +369,44 @@ func extractEmployeeNumber(cnValue string) string {
 		return ""
 	}
 	last := fields[len(fields)-1]
-	for _, r := range last {
-		if r < '0' || r > '9' {
-			return ""
-		}
+	if isAllDigitsStr(last) {
+		return last
+	}
+	if w3 := extractW3Account(last); w3 != "" {
+		return w3[1:]
+	}
+	return ""
+}
+
+// extractW3Account 识别单 ASCII 字母 + 至少 6 位纯数字格式的 w3 账号（如 "f00025639"），
+// 命中则返回末尾 token，否则返回空串。
+func extractW3Account(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	last := fields[len(fields)-1]
+	if len(last) < 7 {
+		return ""
+	}
+	first := last[0]
+	isASCIIAlpha := (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+	if !isASCIIAlpha || !isAllDigitsStr(last[1:]) {
+		return ""
 	}
 	return last
+}
+
+func isAllDigitsStr(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // matchAny 判断 value 是否在白名单中；白名单为空视为不限制。

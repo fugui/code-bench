@@ -1,12 +1,16 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	commonAuth "code-common/backend/auth"
 
 	"code-bench/models"
 
@@ -314,5 +318,211 @@ func TestOrgSync_CollapseChildrenTruncatesAndPreservesLeader_IsolatedPG(t *testi
 	}
 	if !res2.LeaderUpdated || res2.LeaderID == nil || *res2.LeaderID != l4Mgr.ID {
 		t.Fatalf("expected L4 leader %d resolved after uncollapse, got %+v", l4Mgr.ID, res2)
+	}
+}
+
+func TestBatchSyncUserDepartments(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	origOrgAuth := models.AppConfig.Auth.OrgAuth
+	defer func() {
+		models.AppConfig.Auth.OrgAuth = origOrgAuth
+	}()
+
+	var queryCount int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&queryCount, 1)
+		var body IdataRequest
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		// 模拟单人失败
+		if body.EmployeeNumber == "00099999" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"status":500,"message":"upstream error"}`))
+			return
+		}
+		// 模拟 email 查询返回 0 条，触发 employee_number / uid 回落命中
+		if body.PersonMail == "fallback@sunlit-cn.com" {
+			_, _ = w.Write([]byte(`{"status":200,"message":"ok","data":{"result":[]}}`))
+			return
+		}
+		if body.EmployeeNumber == "00025639" {
+			_, _ = w.Write([]byte(`{"status":200,"message":"ok","data":{"result":[]}}`))
+			return
+		}
+		if body.UID == "x00025639" {
+			_, _ = w.Write([]byte(`{
+				"status": 200, "message": "ok",
+				"data": {"result": [{
+					"uid": "x00025639",
+					"employee_number": "00025639",
+					"full_name": "回落用户",
+					"system_person_type": "EMP",
+					"system_person_type2": "Employee",
+					"l1_dept_code": "D1", "l1_name": "新凯来",
+					"l2_dept_code": "D2", "l2_name": "基础软件部"
+				}]}
+			}`))
+			return
+		}
+		if body.EmployeeNumber == "00017108" || body.EmployeeNumber == "00018888" {
+			_, _ = w.Write([]byte(`{
+				"status": 200, "message": "ok",
+				"data": {"result": [{
+					"employee_number": "` + body.EmployeeNumber + `",
+					"full_name": "Star用户",
+					"system_person_type": "EMP",
+					"system_person_type2": "Employee",
+					"l1_dept_code": "D1", "l1_name": "新凯来",
+					"l2_dept_code": "D3", "l2_name": "研发工具部"
+				}]}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":200,"message":"ok","data":{"result":[]}}`))
+	}))
+	defer srv.Close()
+
+	existingDept := models.Department{Name: "既有部门", DeptCode: "D_OLD", Level: 1, DeptPath: "既有部门"}
+	if err := db.Create(&existingDept).Error; err != nil {
+		t.Fatalf("create existingDept: %v", err)
+	}
+
+	now := time.Now()
+	freshTime := now.Add(-2 * time.Hour)
+	staleTime := now.Add(-30 * time.Hour)
+
+	uStarNoDept := models.User{Email: "f00017108@sunlit-cn.com", Name: "Star无部门", EmployeeID: "f00017108", IsActive: true}
+	uFresh := models.User{Email: "fresh@example.com", Name: "近期已同步", EmployeeID: "00016666", DepartmentID: &existingDept.ID, DeptPath: "既有部门", DeptSyncedAt: &freshTime, IsActive: true}
+	uStale := models.User{Email: "stale@example.com", Name: "过期需重刷", EmployeeID: "00018888", DepartmentID: &existingDept.ID, DeptPath: "既有部门", DeptSyncedAt: &staleTime, IsActive: true}
+	uErr := models.User{Email: "err@example.com", Name: "错误用户", EmployeeID: "00099999", IsActive: true}
+	uFallback := models.User{Email: "fallback@sunlit-cn.com", Name: "回落命中", EmployeeID: "x00025639", IsActive: true}
+	for _, u := range []*models.User{&uStarNoDept, &uFresh, &uStale, &uErr, &uFallback} {
+		if err := db.Create(u).Error; err != nil {
+			t.Fatalf("create user %s: %v", u.Name, err)
+		}
+	}
+
+	jwtSecret := "test-batch-orgsync-secret"
+	r := gin.New()
+	api := r.Group("/api")
+	api.Use(commonAuth.AuthMiddleware(commonAuth.AuthConfig{
+		JWTSecretGetter: func() string { return jwtSecret },
+	}))
+	{
+		syncUsers := api.Group("/users")
+		syncUsers.Use(commonAuth.RequireAdmin(commonAuth.RoleBenchAdmin, commonAuth.RolePipelineAdmin))
+		{
+			syncUsers.POST("/sync-departments", BatchSyncUserDepartments)
+		}
+	}
+
+	pipelineToken := makeTestJWT(t, jwtSecret, 101, []string{commonAuth.RolePipelineAdmin})
+	memberToken := makeTestJWT(t, jwtSecret, 102, []string{"user"})
+
+	// 1. 普通成员禁止调用 (403)
+	{
+		body, _ := json.Marshal(BatchOrgSyncRequest{UserIDs: []uint{uStarNoDept.ID}})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/users/sync-departments", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+memberToken)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin, got %d: %s", w.Code, w.Body.String())
+		}
+	}
+
+	// 2. org_auth.enabled=false 时返回 HTTP 200 且 enabled=false（优雅降级）
+	models.AppConfig.Auth.OrgAuth = models.OrgAuthConfig{Enabled: false}
+	{
+		body, _ := json.Marshal(BatchOrgSyncRequest{UserIDs: []uint{uStarNoDept.ID, uFresh.ID}})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/users/sync-departments", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+pipelineToken)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 when org_auth disabled, got %d: %s", w.Code, w.Body.String())
+		}
+		var resp BatchOrgSyncResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response failed: %v", err)
+		}
+		if resp.Enabled || resp.Total != 2 || resp.Skipped != 2 {
+			t.Fatalf("unexpected disabled response: %+v", resp)
+		}
+	}
+
+	// 3. 启用 org_auth 执行方案 A 批量同步
+	atomic.StoreInt32(&queryCount, 0)
+	models.AppConfig.Auth.OrgAuth = models.OrgAuthConfig{
+		Enabled:           true,
+		BaseURL:           srv.URL,
+		AppKey:            "k",
+		UIDSource:         "unique_id",
+		FormalTypeValues:  []string{"EMP"},
+		FormalType2Values: []string{"Employee"},
+	}
+	{
+		body, _ := json.Marshal(BatchOrgSyncRequest{
+			UserIDs:         []uint{uStarNoDept.ID, uFresh.ID, uStale.ID, uErr.ID, uStarNoDept.ID, 999999},
+			StaleAfterHours: 24,
+		})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/users/sync-departments", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+pipelineToken)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for pipeline_admin batch sync, got %d: %s", w.Code, w.Body.String())
+		}
+		var resp BatchOrgSyncResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode batch response failed: %v", err)
+		}
+		if !resp.Enabled || resp.Total != 5 || resp.Synced != 2 || resp.Skipped != 2 || resp.Failed != 1 {
+			t.Fatalf("unexpected batch stats: %+v", resp)
+		}
+		if resp.Results[1].SkippedReason != "fresh_department" {
+			t.Fatalf("expected fresh_department skip for uFresh, got %+v", resp.Results[1])
+		}
+		if resp.Results[4].SkippedReason != "user_not_found" {
+			t.Fatalf("expected user_not_found skip for missing user, got %+v", resp.Results[4])
+		}
+
+		var reloadedStar models.User
+		_ = db.Preload("Department").First(&reloadedStar, uStarNoDept.ID).Error
+		if reloadedStar.DeptPath != "新凯来/研发工具部" || reloadedStar.DepartmentID == nil {
+			t.Fatalf("expected uStarNoDept synced to '新凯来/研发工具部', got %+v", reloadedStar)
+		}
+		var reloadedStale models.User
+		_ = db.First(&reloadedStale, uStale.ID).Error
+		if reloadedStale.DeptPath != "新凯来/研发工具部" {
+			t.Fatalf("expected uStale refreshed to '新凯来/研发工具部', got %+v", reloadedStale)
+		}
+		var reloadedFresh models.User
+		_ = db.First(&reloadedFresh, uFresh.ID).Error
+		if reloadedFresh.DeptPath != "既有部门" {
+			t.Fatalf("expected uFresh unchanged, got %+v", reloadedFresh)
+		}
+	}
+
+	// 4. email 模式返回 0 记录时，自动回落 employee_number -> uid 命中
+	models.AppConfig.Auth.OrgAuth.UIDSource = "email"
+	resFallback := batchSyncUserDepartmentsWithConfig(t.Context(), db, models.AppConfig.Auth.OrgAuth, BatchOrgSyncRequest{
+		UserIDs: []uint{uFallback.ID},
+		Force:   true,
+	})
+	if resFallback.Synced != 1 || resFallback.Failed != 0 {
+		t.Fatalf("expected fallback sync success, got %+v", resFallback)
+	}
+	var reloadedFallback models.User
+	_ = db.First(&reloadedFallback, uFallback.ID).Error
+	if reloadedFallback.DeptPath != "新凯来/基础软件部" {
+		t.Fatalf("expected uFallback synced to '新凯来/基础软件部', got %q", reloadedFallback.DeptPath)
 	}
 }

@@ -167,6 +167,12 @@ func main() {
 					adminUsers.POST("/:id/sync-department", handlers.SyncUserDepartment)
 				}
 
+				syncUsers := apiProtected.Group("/users")
+				syncUsers.Use(commonAuth.RequireAdmin(commonAuth.RoleBenchAdmin, commonAuth.RolePipelineAdmin))
+				{
+					syncUsers.POST("/sync-departments", handlers.BatchSyncUserDepartments)
+				}
+
 				// Repository APIs (只读与导出全员可用；手工兜底写操作仅限 super_admin；单向同步对 bench_admin/pipeline_admin 开放)
 				apiProtected.GET("/repos", handlers.GetRepos)
 				apiProtected.GET("/repos/export", handlers.ExportRepos)
