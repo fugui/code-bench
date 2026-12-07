@@ -688,7 +688,7 @@ def run_import(
             "type": "module",
             "parent_id": fg_id,
             "repo_id": repo_id if (repo_id is not None and repo_id > 0) else None,
-            "subdirectory": r["subdirectory"],
+            "subdirectory": r["subdirectory"] if repo_id is not None else "",
             "artifacts": r["artifacts"],
             "fd_code": r["fd_code"],
             "description": r["description"],

@@ -333,6 +333,12 @@ func TestArchElementMetadataValidation(t *testing.T) {
 	db.Create(&sub)
 	grp := models.ArchitectureElement{Identifier: "GRP_META", NameCn: "元功能组", NameEn: "Meta Grp", Type: models.ArchTypeGroup, ParentID: &sub.ID}
 	db.Create(&grp)
+	metaRepo := models.Repository{
+		Name:     "meta-repo",
+		URL:      "ssh://git@example.com/meta/meta-repo.git",
+		IsActive: true,
+	}
+	db.Create(&metaRepo)
 
 	// 1. subdirectory 自动清洗 ./ 与 / 前缀；复合后缀 SCH,LCH 与 fd_code 通过
 	payload := map[string]interface{}{
@@ -341,6 +347,7 @@ func TestArchElementMetadataValidation(t *testing.T) {
 		"name_en":      "Single Path Mod",
 		"type":         "module",
 		"parent_id":    grp.ID,
+		"repo_id":      metaRepo.ID,
 		"subdirectory": " ./services/auth/ ",
 		"artifacts":    "libauth:SCH,LCH; auth_cli:DHH; ",
 		"fd_code":      "fd0102",
@@ -362,12 +369,13 @@ func TestArchElementMetadataValidation(t *testing.T) {
 		t.Fatalf("expected uppercased fd_code 'FD0102', got %q", modSingle.FDCode)
 	}
 
-	// 2. 拦截非法入参：.. 路径跳转、重复后缀 SCH,SCH、非法后缀、非法 fd_code
+	// 2. 拦截非法入参：.. 路径跳转、重复后缀 SCH,SCH、非法后缀、非法 fd_code、未关联代码仓设置子目录
 	badCases := []struct {
 		name string
 		body string
 	}{
-		{"traversal", `{"identifier":"M1","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"subdirectory":"../secret"}`},
+		{"traversal", `{"identifier":"M1","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"repo_id":` + strconv.Itoa(int(metaRepo.ID)) + `,"subdirectory":"../secret"}`},
+		{"subdir_without_repo", `{"identifier":"M_NO_REPO","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"subdirectory":"services/auth"}`},
 		{"dup_arch", `{"identifier":"M2","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"artifacts":"app:SCH,SCH"}`},
 		{"bad_arch", `{"identifier":"M3","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"artifacts":"app:ARM64"}`},
 		{"bad_fd", `{"identifier":"M4","name_cn":"A","name_en":"A","type":"module","parent_id":` + strconv.Itoa(int(grp.ID)) + `,"fd_code":"FD12"}`},
@@ -377,6 +385,24 @@ func TestArchElementMetadataValidation(t *testing.T) {
 		if wBad.Code != http.StatusBadRequest {
 			t.Fatalf("case %s: expected 400, got %d (%s)", tc.name, wBad.Code, wBad.Body.String())
 		}
+	}
+
+	// 3. PATCH 校验：未关联代码仓元素设置 subdirectory 返回 400；同时传 repo_id: null 与非空 subdirectory 返回 400
+	wNoRepoNode := doArchRequest(r, "POST", "/api/arch-elements", `{"identifier":"M_UNBOUND","name_cn":"无仓模块","name_en":"Unbound","type":"module","parent_id":`+strconv.Itoa(int(grp.ID))+`}`)
+	if wNoRepoNode.Code != http.StatusCreated {
+		t.Fatalf("create unbound module failed: %d %s", wNoRepoNode.Code, wNoRepoNode.Body.String())
+	}
+	var unboundMod models.ArchitectureElement
+	_ = json.Unmarshal(wNoRepoNode.Body.Bytes(), &unboundMod)
+
+	wPatchUnbound := doArchRequest(r, "PATCH", "/api/arch-elements/"+strconv.Itoa(int(unboundMod.ID)), `{"subdirectory":"src/a"}`)
+	if wPatchUnbound.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 setting subdirectory on unbound element, got %d (%s)", wPatchUnbound.Code, wPatchUnbound.Body.String())
+	}
+
+	wPatchClearWithSubdir := doArchRequest(r, "PATCH", "/api/arch-elements/"+strconv.Itoa(int(modSingle.ID)), `{"repo_id":null,"subdirectory":"src/a"}`)
+	if wPatchClearWithSubdir.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 clearing repo_id with non-empty subdirectory, got %d (%s)", wPatchClearWithSubdir.Code, wPatchClearWithSubdir.Body.String())
 	}
 }
 
@@ -456,13 +482,14 @@ func TestUpdateArchElementClearNullableRelations(t *testing.T) {
 	}
 
 	sub := models.ArchitectureElement{
-		Identifier: "MC",
-		NameCn:     "机器控制",
-		NameEn:     "Machine Controller",
-		Type:       models.ArchTypeSubsystem,
-		ParentID:   &prod.ID,
-		OwnerID:    &owner.ID,
-		RepoID:     &repo.ID,
+		Identifier:   "MC",
+		NameCn:       "机器控制",
+		NameEn:       "Machine Controller",
+		Type:         models.ArchTypeSubsystem,
+		ParentID:     &prod.ID,
+		OwnerID:      &owner.ID,
+		RepoID:       &repo.ID,
+		Subdirectory: "services/mc",
 	}
 	if err := db.Create(&sub).Error; err != nil {
 		t.Fatalf("create subsystem failed: %v", err)
@@ -497,8 +524,8 @@ func TestUpdateArchElementClearNullableRelations(t *testing.T) {
 	if err := json.Unmarshal(wClearRepo.Body.Bytes(), &clearRepoResp); err != nil {
 		t.Fatalf("unmarshal clear repo response failed: %v", err)
 	}
-	if clearRepoResp.RepoID != nil || clearRepoResp.Repo != nil {
-		t.Fatalf("expected repo_id and repo cleared in response, got repo_id=%v repo=%v", clearRepoResp.RepoID, clearRepoResp.Repo)
+	if clearRepoResp.RepoID != nil || clearRepoResp.Repo != nil || clearRepoResp.Subdirectory != "" {
+		t.Fatalf("expected repo_id, repo and subdirectory cleared in response, got repo_id=%v repo=%v subdirectory=%q", clearRepoResp.RepoID, clearRepoResp.Repo, clearRepoResp.Subdirectory)
 	}
 	if clearRepoResp.OwnerID == nil || *clearRepoResp.OwnerID != owner.ID {
 		t.Fatalf("expected owner_id untouched as %d, got %v", owner.ID, clearRepoResp.OwnerID)
@@ -507,8 +534,8 @@ func TestUpdateArchElementClearNullableRelations(t *testing.T) {
 	if err := db.First(&dbAfterClearRepo, sub.ID).Error; err != nil {
 		t.Fatalf("reload after clear repo failed: %v", err)
 	}
-	if dbAfterClearRepo.RepoID != nil {
-		t.Fatalf("expected DB repo_id NULL, got %v", *dbAfterClearRepo.RepoID)
+	if dbAfterClearRepo.RepoID != nil || dbAfterClearRepo.Subdirectory != "" {
+		t.Fatalf("expected DB repo_id NULL and subdirectory empty, got repo_id=%v subdirectory=%q", dbAfterClearRepo.RepoID, dbAfterClearRepo.Subdirectory)
 	}
 
 	// 3. 显式传 owner_id: null，必须清空数据库 owner_id 并返回 owner_id=null 与 owner=null

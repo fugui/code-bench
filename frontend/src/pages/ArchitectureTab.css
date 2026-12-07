@@ -437,3 +437,40 @@
   font-weight: 500;
 }
 
+.code-arch-form-row-3 {
+  grid-column: span 2;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem 1.5rem;
+}
+
+.code-arch-repo-row {
+  grid-column: span 2;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1.25rem 1.5rem;
+  align-items: start;
+}
+
+.code-arch-field-hint {
+  margin: 0.35rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--color-text-muted);
+}
+
+.code-arch-detail-repo-row {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 2rem;
+  align-items: flex-start;
+}
+
+@media (max-width: 720px) {
+  .code-arch-form-row-3,
+  .code-arch-repo-row {
+    grid-template-columns: 1fr;
+  }
+}
+

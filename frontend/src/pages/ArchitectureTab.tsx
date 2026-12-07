@@ -440,7 +440,7 @@ function ArchitectureTab() {
       repo_id: node.repo_id || '',
       artifacts: node.artifacts || '',
       fd_code: node.fd_code || '',
-      subdirectory: node.subdirectory || '',
+      subdirectory: node.repo_id ? (node.subdirectory || '') : '',
       related_developers: relDevs,
       description: node.description || ''
     });
@@ -485,7 +485,7 @@ function ArchitectureTab() {
       repo_id: formData.repo_id ? Number(formData.repo_id) : null,
       artifacts: formData.artifacts.trim(),
       fd_code: formData.fd_code.trim().toUpperCase(),
-      subdirectory: formData.subdirectory.trim(),
+      subdirectory: formData.repo_id ? formData.subdirectory.trim() : '',
       related_developers: formData.related_developers,
       description: formData.description.trim()
     };
@@ -819,76 +819,81 @@ function ArchitectureTab() {
                     {selectedNode.fd_code ? selectedNode.fd_code : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
                   </span>
                 </div>
-                <div style={{ gridColumn: 'span 2' }}>
-                  <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>关联代码仓</span>
-                  {(() => {
-                    const boundRepo = selectedNode.repo || (selectedNode.repo_id ? repos.find(r => r.id === selectedNode.repo_id) : undefined);
-                    if (!boundRepo) {
-                      return <span style={{ fontSize: '0.9rem', color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>;
-                    }
-                    const repoWebUrl = resolveRepoWebUrl(boundRepo.http_url, boundRepo.url);
-                    const isCrossSubsystem = Boolean(
-                      boundRepo.subsystem_id &&
-                      selectedAncestorSubsystem &&
-                      boundRepo.subsystem_id !== selectedAncestorSubsystem.id
-                    );
-                    const repoOwnSub = boundRepo.subsystem_id
-                      ? elements.find(el => el.id === boundRepo.subsystem_id)
-                      : undefined;
-                    return (
-                      <div className="code-arch-repo-capsule">
-                        <GitBranch size={14} style={{ color: 'var(--color-primary)' }} />
-                        {repoWebUrl ? (
-                          <a href={repoWebUrl} target="_blank" rel="noopener noreferrer" className="code-arch-link" title={repoWebUrl}>
-                            {boundRepo.name}
-                          </a>
+                {(() => {
+                  const boundRepo = selectedNode.repo || (selectedNode.repo_id ? repos.find(r => r.id === selectedNode.repo_id) : undefined);
+                  const repoWebUrl = boundRepo ? resolveRepoWebUrl(boundRepo.http_url, boundRepo.url) : '';
+                  const isCrossSubsystem = Boolean(
+                    boundRepo?.subsystem_id &&
+                    selectedAncestorSubsystem &&
+                    boundRepo.subsystem_id !== selectedAncestorSubsystem.id
+                  );
+                  const repoOwnSub = boundRepo?.subsystem_id
+                    ? elements.find(el => el.id === boundRepo.subsystem_id)
+                    : undefined;
+                  return (
+                    <div className="code-arch-detail-repo-row">
+                      <div>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>关联代码仓</span>
+                        {!boundRepo ? (
+                          <span style={{ fontSize: '0.9rem', color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>
                         ) : (
-                          <span style={{ fontWeight: 600, color: 'var(--color-text-primary)' }}>{boundRepo.name}</span>
-                        )}
-                        {boundRepo.is_archived && (
-                          <span className="code-arch-status-pill code-arch-status-pill--muted">已归档</span>
-                        )}
-                        {boundRepo.is_active === false && (
-                          <span className="code-arch-status-pill code-arch-status-pill--danger">已停用</span>
-                        )}
-                        {isCrossSubsystem && (
-                          <span
-                            className="code-arch-status-pill code-arch-status-pill--warning"
-                            title={repoOwnSub ? `该代码仓归属于子系统：${repoOwnSub.name_cn} [${repoOwnSub.identifier}]` : '该代码仓归属于其他子系统'}
-                          >
-                            跨子系统复用
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/admin/teams/repositories?repo_id=${boundRepo.id}`)}
-                          className="btn btn-secondary"
-                          style={{ padding: '2px 8px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: 3 }}
-                          title="在 CodeBench 代码仓台账中查看"
-                        >
-                          <Database size={12} /> 台账 ↗
-                        </button>
-                        {hasPipelineModule && boundRepo.project_id && (
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/pipeline/managed-repos/hub?repo_id=${encodeURIComponent(boundRepo.project_id!)}&tab=links`)}
-                            className="btn btn-secondary"
-                            style={{ padding: '2px 8px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: 3 }}
-                            title="前往被管代码仓大盘查看与管控"
-                          >
-                            <ExternalLink size={12} /> 管控大盘 ↗
-                          </button>
+                          <div className="code-arch-repo-capsule">
+                            <GitBranch size={14} style={{ color: 'var(--color-primary)' }} />
+                            {repoWebUrl ? (
+                              <a href={repoWebUrl} target="_blank" rel="noopener noreferrer" className="code-arch-link" title={repoWebUrl}>
+                                {boundRepo.name}
+                              </a>
+                            ) : (
+                              <span style={{ fontWeight: 600, color: 'var(--color-text-primary)' }}>{boundRepo.name}</span>
+                            )}
+                            {boundRepo.is_archived && (
+                              <span className="code-arch-status-pill code-arch-status-pill--muted">已归档</span>
+                            )}
+                            {boundRepo.is_active === false && (
+                              <span className="code-arch-status-pill code-arch-status-pill--danger">已停用</span>
+                            )}
+                            {isCrossSubsystem && (
+                              <span
+                                className="code-arch-status-pill code-arch-status-pill--warning"
+                                title={repoOwnSub ? `该代码仓归属于子系统：${repoOwnSub.name_cn} [${repoOwnSub.identifier}]` : '该代码仓归属于其他子系统'}
+                              >
+                                跨子系统复用
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/admin/teams/repositories?repo_id=${boundRepo.id}`)}
+                              className="btn btn-secondary"
+                              style={{ padding: '2px 8px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                              title="在 CodeBench 代码仓台账中查看"
+                            >
+                              <Database size={12} /> 台账 ↗
+                            </button>
+                            {hasPipelineModule && boundRepo.project_id && (
+                              <button
+                                type="button"
+                                onClick={() => navigate(`/pipeline/managed-repos/hub?repo_id=${encodeURIComponent(boundRepo.project_id!)}&tab=links`)}
+                                className="btn btn-secondary"
+                                style={{ padding: '2px 8px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                                title="前往被管代码仓大盘查看与管控"
+                              >
+                                <ExternalLink size={12} /> 管控大盘 ↗
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
-                    );
-                  })()}
-                </div>
-                <div>
-                  <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>子目录路径</span>
-                  <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, fontFamily: 'var(--font-family-mono, monospace)' }}>
-                    {selectedNode.subdirectory ? selectedNode.subdirectory : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
-                  </span>
-                </div>
+                      {boundRepo && (
+                        <div>
+                          <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>子目录路径</span>
+                          <span style={{ fontSize: '0.9rem', color: 'var(--color-text-primary)', fontWeight: 500, fontFamily: 'var(--font-family-mono, monospace)' }}>
+                            {selectedNode.subdirectory ? selectedNode.subdirectory : <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div style={{ gridColumn: 'span 2' }}>
                   <span style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '0.25rem' }}>构建产物</span>
                   {artifactItems.length > 0 ? (
@@ -1265,109 +1270,125 @@ function ArchitectureTab() {
               />
             </div>
 
-            <div>
-              <label className="code-arch-field-label">父级架构元素 (Parent Node)</label>
-              <select
-                required={formData.type !== 'product'}
-                value={formData.parent_id}
-                onChange={e => setFormData({ ...formData, parent_id: e.target.value ? Number(e.target.value) : '' })}
-                className="code-select w-full"
-                disabled={formData.type === 'product'}
-              >
-                {formData.type === 'product' ? (
-                  <option value="">-- 顶级根节点 --</option>
-                ) : (
-                  <option value="">-- 请选择父级架构元素 --</option>
-                )}
-                {potentialParents.map(parent => (
-                  <option key={parent.id} value={parent.id}>
-                    {parent.name_cn} [{parent.identifier}] ({getTypeLabel(parent.type)})
-                  </option>
-                ))}
-              </select>
-            </div>
+            <div className="code-arch-form-row-3">
+              <div>
+                <label className="code-arch-field-label">父级架构元素 (Parent Node)</label>
+                <select
+                  required={formData.type !== 'product'}
+                  value={formData.parent_id}
+                  onChange={e => setFormData({ ...formData, parent_id: e.target.value ? Number(e.target.value) : '' })}
+                  className="code-select w-full"
+                  disabled={formData.type === 'product'}
+                >
+                  {formData.type === 'product' ? (
+                    <option value="">-- 顶级根节点 --</option>
+                  ) : (
+                    <option value="">-- 请选择父级架构元素 --</option>
+                  )}
+                  {potentialParents.map(parent => (
+                    <option key={parent.id} value={parent.id}>
+                      {parent.name_cn} [{parent.identifier}] ({getTypeLabel(parent.type)})
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div>
-              <label className="code-arch-field-label">责任人 (Owner)</label>
-              <MemberSearchSelect
-                value={formData.owner_id}
-                onChange={id => setFormData({ ...formData, owner_id: id || '' })}
-              />
-            </div>
+              <div>
+                <label className="code-arch-field-label">责任人 (Owner)</label>
+                <MemberSearchSelect
+                  value={formData.owner_id}
+                  onChange={id => setFormData({ ...formData, owner_id: id || '' })}
+                />
+              </div>
 
-            <div>
-              <label className="code-arch-field-label">所属 FD (FD Code)</label>
-              <input
-                type="text"
-                placeholder="例如: FD0102"
-                value={formData.fd_code}
-                onChange={e => setFormData({ ...formData, fd_code: e.target.value })}
-                className="code-input w-full"
-              />
-            </div>
-
-            <div>
-              <label className="code-arch-field-label">关联代码仓 (Linked Repo)</label>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+              <div>
+                <label className="code-arch-field-label">所属 FD (FD Code)</label>
                 <input
                   type="text"
-                  placeholder="输入仓库名 / Project ID / 组路径检索..."
-                  value={repoSelectSearch}
-                  onChange={e => setRepoSelectSearch(e.target.value)}
+                  placeholder="例如: FD0102"
+                  value={formData.fd_code}
+                  onChange={e => setFormData({ ...formData, fd_code: e.target.value })}
                   className="code-input w-full"
-                  style={{ fontSize: '0.8rem' }}
                 />
-                <select
-                  value={formData.repo_id}
-                  onChange={e => setFormData({ ...formData, repo_id: e.target.value ? Number(e.target.value) : '' })}
-                  className="code-select w-full"
-                >
-                  <option value="">-- 不关联代码仓 --</option>
-                  {groupedRepoOptions.currentSubsystemRepos.length > 0 && (
-                    <optgroup label="当前子系统代码仓（优先）">
-                      {groupedRepoOptions.currentSubsystemRepos.map(r => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                          {r.managed_group_path ? ` (${r.managed_group_path})` : ''}
-                          {r.is_archived ? ' [已归档]' : r.is_active === false ? ' [已停用]' : ''}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {groupedRepoOptions.otherRepos.length > 0 && (
-                    <optgroup label={groupedRepoOptions.currentSubsystemRepos.length > 0 ? '其他子系统代码仓' : '全部代码仓'}>
-                      {groupedRepoOptions.otherRepos.map(r => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                          {r.managed_group_path ? ` (${r.managed_group_path})` : ''}
-                          {r.is_archived ? ' [已归档]' : r.is_active === false ? ' [已停用]' : ''}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </select>
-                {hasPipelineModule && (
-                  <button
-                    type="button"
-                    onClick={() => navigate('/pipeline/managed-repos/hub')}
-                    className="btn btn-secondary"
-                    style={{ alignSelf: 'flex-start', padding: '2px 8px', fontSize: '0.75rem' }}
-                  >
-                    未找到目标代码仓？前往被管代码仓大盘纳管 ↗
-                  </button>
-                )}
               </div>
             </div>
 
-            <div>
-              <label className="code-arch-field-label">子目录路径 (Subdirectory Path)</label>
-              <input
-                type="text"
-                placeholder="例如: src/components/security"
-                value={formData.subdirectory}
-                onChange={e => setFormData({ ...formData, subdirectory: e.target.value })}
-                className="code-input w-full"
-              />
+            <div className="code-arch-repo-row">
+              <div>
+                <label className="code-arch-field-label">关联代码仓 (Linked Repo)</label>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  <input
+                    type="text"
+                    placeholder="输入仓库名 / Project ID / 组路径检索..."
+                    value={repoSelectSearch}
+                    onChange={e => setRepoSelectSearch(e.target.value)}
+                    className="code-input w-full"
+                    style={{ fontSize: '0.8rem' }}
+                  />
+                  <select
+                    value={formData.repo_id}
+                    onChange={e => {
+                      const nextRepoId = e.target.value ? Number(e.target.value) : '';
+                      setFormData(prev => ({
+                        ...prev,
+                        repo_id: nextRepoId,
+                        subdirectory: nextRepoId ? prev.subdirectory : '',
+                      }));
+                    }}
+                    className="code-select w-full"
+                  >
+                    <option value="">-- 不关联代码仓 --</option>
+                    {groupedRepoOptions.currentSubsystemRepos.length > 0 && (
+                      <optgroup label="当前子系统代码仓（优先）">
+                        {groupedRepoOptions.currentSubsystemRepos.map(r => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                            {r.managed_group_path ? ` (${r.managed_group_path})` : ''}
+                            {r.is_archived ? ' [已归档]' : r.is_active === false ? ' [已停用]' : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {groupedRepoOptions.otherRepos.length > 0 && (
+                      <optgroup label={groupedRepoOptions.currentSubsystemRepos.length > 0 ? '其他子系统代码仓' : '全部代码仓'}>
+                        {groupedRepoOptions.otherRepos.map(r => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                            {r.managed_group_path ? ` (${r.managed_group_path})` : ''}
+                            {r.is_archived ? ' [已归档]' : r.is_active === false ? ' [已停用]' : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  {hasPipelineModule && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/pipeline/managed-repos/hub')}
+                      className="btn btn-secondary"
+                      style={{ alignSelf: 'flex-start', padding: '2px 8px', fontSize: '0.75rem' }}
+                    >
+                      未找到目标代码仓？前往被管代码仓大盘纳管 ↗
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {formData.repo_id !== '' && (
+                <div>
+                  <label className="code-arch-field-label">子目录路径 (Subdirectory Path)</label>
+                  <input
+                    type="text"
+                    placeholder="例如: src/components/security"
+                    value={formData.subdirectory}
+                    onChange={e => setFormData({ ...formData, subdirectory: e.target.value })}
+                    className="code-input w-full"
+                  />
+                  <p className="code-arch-field-hint">
+                    可选，仅在架构元素对应代码仓内某一子目录时填写；留空表示整个代码仓。
+                  </p>
+                </div>
+              )}
             </div>
 
             <div style={{ gridColumn: 'span 2' }}>

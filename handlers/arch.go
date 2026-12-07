@@ -561,6 +561,10 @@ func CreateArchElement(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if subdir != "" && element.RepoID == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未关联代码仓时不能设置子目录路径"})
+		return
+	}
 	element.Subdirectory = subdir
 
 	relatedDevs, err := normalizeRelatedDevelopersJSON(element.RelatedDevelopers)
@@ -661,6 +665,7 @@ func UpdateArchElement(c *gin.Context) {
 	targetIdentifier := element.Identifier
 	targetType := element.Type
 	targetParentID := element.ParentID
+	targetRepoID := element.RepoID
 
 	if input.Identifier != nil {
 		cleanedID := strings.ToUpper(strings.TrimSpace(*input.Identifier))
@@ -736,6 +741,7 @@ func UpdateArchElement(c *gin.Context) {
 	}
 	if input.RepoID.Set {
 		if input.RepoID.Value == nil {
+			targetRepoID = nil
 			updates["repo_id"] = nil
 		} else {
 			newRepoID := *input.RepoID.Value
@@ -744,6 +750,7 @@ func UpdateArchElement(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "关联代码仓不存在"})
 				return
 			}
+			targetRepoID = &newRepoID
 			updates["repo_id"] = newRepoID
 		}
 	}
@@ -769,7 +776,13 @@ func UpdateArchElement(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		if sd != "" && targetRepoID == nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "未关联代码仓时不能设置子目录路径"})
+			return
+		}
 		updates["subdirectory"] = sd
+	} else if input.RepoID.Set && input.RepoID.Value == nil && element.Subdirectory != "" {
+		updates["subdirectory"] = ""
 	}
 	if input.RelatedDevelopers != nil {
 		relJSON, err := normalizeRelatedDevelopersList(*input.RelatedDevelopers)
