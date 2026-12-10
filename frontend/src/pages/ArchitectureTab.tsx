@@ -33,7 +33,6 @@ import {
   BookOpen,
   CheckCircle2,
   AlertTriangle,
-  CircleDashed,
   ExternalLink,
   Database
 } from 'lucide-react';
@@ -587,7 +586,7 @@ function ArchitectureTab() {
     const treeBoundRepo = node.repo || (node.repo_id ? repos.find(r => r.id === node.repo_id) : undefined);
 
     return (
-      <div key={node.id} style={{ display: 'flex', flexDirection: 'column' }}>
+      <div key={node.id} className="code-arch-tree-branch">
         <div
           onClick={() => selectNode(node)}
           className={`code-arch-tree-node${isSelected ? ' code-arch-tree-node--selected' : ''}`}
@@ -613,29 +612,20 @@ function ArchitectureTab() {
               </span>
             </span>
 
-            {(node.type === 'group' || node.type === 'module') && (
-              treeBoundRepo ? (
-                treeBoundRepo.is_archived || treeBoundRepo.is_active === false ? (
-                  <span
-                    className="code-arch-tree-repo-dot code-arch-tree-repo-dot--warn"
-                    title={`关联代码仓 ${treeBoundRepo.name} 已归档或停用`}
-                  >
-                    <AlertTriangle size={12} />
-                  </span>
-                ) : (
-                  <span
-                    className="code-arch-tree-repo-dot code-arch-tree-repo-dot--active"
-                    title={`已关联代码仓：${treeBoundRepo.name}`}
-                  >
-                    <CheckCircle2 size={12} />
-                  </span>
-                )
+            {(node.type === 'group' || node.type === 'module') && treeBoundRepo && (
+              treeBoundRepo.is_archived || treeBoundRepo.is_active === false ? (
+                <span
+                  className="code-arch-tree-repo-dot code-arch-tree-repo-dot--warn"
+                  title={`关联代码仓 ${treeBoundRepo.name} 已归档或停用`}
+                >
+                  <AlertTriangle size={12} />
+                </span>
               ) : (
                 <span
-                  className="code-arch-tree-repo-dot code-arch-tree-repo-dot--none"
-                  title="暂未关联代码仓"
+                  className="code-arch-tree-repo-dot code-arch-tree-repo-dot--active"
+                  title={`已关联代码仓：${treeBoundRepo.name}`}
                 >
-                  <CircleDashed size={12} />
+                  <CheckCircle2 size={12} />
                 </span>
               )
             )}
@@ -719,7 +709,7 @@ function ArchitectureTab() {
 
       {/* LEFT: Arch tree panel */}
       <div className="code-arch-tree-pane">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div className="code-arch-tree-header">
           <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>架构元素树</h3>
           <button
             type="button"
@@ -732,7 +722,7 @@ function ArchitectureTab() {
         </div>
 
         {/* Search Input */}
-        <div style={{ position: 'relative' }}>
+        <div className="code-arch-tree-search">
           <input
             type="text"
             placeholder="搜索架构元素或 FD..."

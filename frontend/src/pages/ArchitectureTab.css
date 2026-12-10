@@ -60,13 +60,18 @@
 }
 
 .code-arch-tree-actions {
+  position: absolute;
+  right: 0.35rem;
+  top: 50%;
+  transform: translateY(-50%);
   display: flex;
   align-items: center;
   gap: 0.2rem;
-  flex-shrink: 0;
-  padding-left: 0.25rem;
+  padding: 0.1rem 0.25rem;
   border-radius: var(--radius-xs, 4px);
-  background: transparent;
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-primary);
+  box-shadow: var(--shadow-sm);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.15s ease;
@@ -196,7 +201,7 @@
 }
 
 .code-arch-tree-pane {
-  width: 300px;
+  width: 320px;
   border-right: 1px solid var(--color-border-primary);
   padding-right: 1.25rem;
   display: flex;
@@ -206,13 +211,32 @@
   min-height: 0;
 }
 
-.code-arch-tree-list {
+.code-arch-tree-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.code-arch-tree-search {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.code-arch-tree-pane .code-arch-tree-list {
   flex: 1;
   min-height: 0;
+  max-height: none;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 0.2rem;
+}
+
+.code-arch-tree-branch {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
 }
 
 .code-arch-detail-pane {
@@ -293,11 +317,6 @@
 
 .code-arch-tree-repo-dot--warn {
   color: var(--color-warning);
-}
-
-.code-arch-tree-repo-dot--none {
-  color: var(--color-text-muted);
-  opacity: 0.55;
 }
 
 .code-arch-subtabs {
