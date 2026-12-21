@@ -1053,6 +1053,19 @@ function MainLayout({
     return null;
   }, [accessibleModules, pinnedKeys, location.pathname]);
 
+  const activeDevOverrides = React.useMemo(
+    () => devOverrides.filter((o) => o.enabled),
+    [devOverrides],
+  );
+
+  const showDevMountEntry = shouldShowDevMountEntry({
+    user,
+    search: location.search,
+    isDevBuild: import.meta.env.DEV,
+    sessionUnlocked: devSessionUnlocked,
+    hasActiveOverrides: activeDevOverrides.length > 0,
+  });
+
   const isPublicRoute = location.pathname.startsWith('/shield/public/');
 
   if (isPublicRoute) {
@@ -1076,19 +1089,6 @@ function MainLayout({
       </div>
     );
   }
-
-  const activeDevOverrides = React.useMemo(
-    () => devOverrides.filter((o) => o.enabled),
-    [devOverrides],
-  );
-
-  const showDevMountEntry = shouldShowDevMountEntry({
-    user,
-    search: location.search,
-    isDevBuild: import.meta.env.DEV,
-    sessionUnlocked: devSessionUnlocked,
-    hasActiveOverrides: activeDevOverrides.length > 0,
-  });
 
   if (!user && location.pathname !== '/oauth2/callback') {
     return (
