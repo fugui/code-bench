@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "lint": "eslint .",
-    "test": "node --test src/utils/frontmatter.test.ts src/utils/repoLinkage.test.ts",
+    "test": "node --test src/utils/frontmatter.test.ts src/utils/repoLinkage.test.ts src/utils/devOverrides.test.ts src/utils/moduleLoader.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -3,6 +3,7 @@ package database
 import (
 	"code-common/backend/gormdb"
 	"log"
+	"sort"
 	"strings"
 
 	"code-bench/models"
@@ -33,6 +34,7 @@ func InitDB() {
 		&models.DocStat{},
 		&models.DocComment{},
 		&models.SysAuditLog{},
+		&models.PortalModule{},
 	)
 	if err != nil {
 		log.Fatalf("[Database] Migration failed: %v", err)
@@ -40,6 +42,10 @@ func InitDB() {
 
 	if err := EnsureDefaultProductAndMigrate(DB); err != nil {
 		log.Fatalf("[Database] Default product migration failed: %v", err)
+	}
+
+	if err := SeedPortalModulesFromConfig(DB, models.AppConfig.Gateways); err != nil {
+		log.Fatalf("[Database] Portal modules baseline seed failed: %v", err)
 	}
 
 	// Seed admin user
@@ -189,4 +195,69 @@ func EnsureDefaultProductAndMigrate(db *gorm.DB) error {
 
 		return nil
 	})
+}
+
+// SeedPortalModulesFromConfig 将 config.yaml gateways 幂等导入 portal_modules 作为基线种子。
+// 遵循 Q-2 决议：DB 为唯一事实源，若数据库中已存在相同 key 的记录，绝不覆盖。
+func SeedPortalModulesFromConfig(db *gorm.DB, gateways map[string]models.GatewayItem) error {
+	if db == nil || len(gateways) == 0 {
+		return nil
+	}
+
+	keys := make([]string, 0, len(gateways))
+	for k := range gateways {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var seededKeys []string
+	var keptDBKeys []string
+
+	for _, rawKey := range keys {
+		key := strings.TrimSpace(strings.ToLower(rawKey))
+		if key == "" {
+			continue
+		}
+		item := gateways[rawKey]
+		targetURL := strings.TrimSpace(item.URL)
+		if targetURL == "" {
+			continue
+		}
+
+		var count int64
+		if err := db.Model(&models.PortalModule{}).Where("key = ?", key).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			keptDBKeys = append(keptDBKeys, key)
+			continue
+		}
+
+		meta := models.BuildModuleMeta(key, item)
+		rec := models.PortalModule{
+			Key:            key,
+			URL:            strings.TrimRight(targetURL, "/"),
+			Title:          meta.Title,
+			Icon:           meta.Icon,
+			Description:    meta.Description,
+			SortOrder:      meta.Order,
+			DefaultPinned:  meta.DefaultPinned,
+			SuperAdminOnly: meta.SuperAdminOnly,
+			Stage:          models.ModuleStagePublished,
+			Visibility:     models.ModuleVisibilityPublic,
+			Source:         models.ModuleSourceConfig,
+		}
+		if err := db.Create(&rec).Error; err != nil {
+			return err
+		}
+		seededKeys = append(seededKeys, key)
+	}
+
+	if len(seededKeys) > 0 {
+		log.Printf("[Database] Seeded portal_modules baseline from config.yaml: %s", strings.Join(seededKeys, ", "))
+	}
+	if len(keptDBKeys) > 0 {
+		log.Printf("[Database] Kept existing portal_modules DB records (config.yaml ignored per Q-2): %s", strings.Join(keptDBKeys, ", "))
+	}
+	return nil
 }

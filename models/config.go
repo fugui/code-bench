@@ -107,15 +107,51 @@ func (g *GatewayItem) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type ModuleMeta struct {
-	Key            string `json:"key"`
-	Path           string `json:"path"`
-	Entry          string `json:"entry"`
-	Title          string `json:"title"`
-	Icon           string `json:"icon"`
-	Description    string `json:"description"`
-	SuperAdminOnly bool   `json:"superAdminOnly,omitempty"`
-	Order          int    `json:"order"`
-	DefaultPinned  bool   `json:"defaultPinned,omitempty"`
+	Key               string `json:"key"`
+	Path              string `json:"path"`
+	Entry             string `json:"entry"`
+	Title             string `json:"title"`
+	Icon              string `json:"icon"`
+	Description       string `json:"description"`
+	SuperAdminOnly    bool   `json:"superAdminOnly,omitempty"`
+	Order             int    `json:"order"`
+	DefaultPinned     bool   `json:"defaultPinned,omitempty"`
+	Stage             string `json:"stage,omitempty"`
+	Visibility        string `json:"visibility,omitempty"`
+	IsOwner           bool   `json:"isOwner,omitempty"`
+	LastHealthStatus  string `json:"lastHealthStatus,omitempty"`
+	LastHealthVersion string `json:"lastHealthVersion,omitempty"`
+}
+
+// DefaultBlockedPorts 动态反向代理与连通性探测默认封禁的高危基础设施端口
+var DefaultBlockedPorts = []int{22, 23, 25, 3306, 5432, 6379, 27017, 9200}
+
+// GatewaySecurityConfig 动态网关与探测 SSRF 安全策略配置
+type GatewaySecurityConfig struct {
+	AllowDevDraftProxy      bool     `yaml:"allow_dev_draft_proxy"`       // Q-1 已定稿：生产环境默认 false，仅管理员操作服务端代理
+	DenyLoopbackForNonAdmin *bool    `yaml:"deny_loopback_for_non_admin"` // 默认 true：非管理员禁止提交回环地址作为服务端上游
+	AllowedSchemes          []string `yaml:"allowed_schemes"`             // 默认 ["http", "https"]
+	AllowedCIDRs            []string `yaml:"allowed_cidrs"`               // 可选：限制允许的内网网段 CIDR
+	AllowedHosts            []string `yaml:"allowed_hosts"`               // 可选：显式允许的域名白名单（支持精确或 *.domain）
+	BlockedPorts            []int    `yaml:"blocked_ports"`               // 默认封禁高危数据库/运维端口
+}
+
+func (g GatewaySecurityConfig) ShouldDenyLoopbackForNonAdmin() bool {
+	return g.DenyLoopbackForNonAdmin == nil || *g.DenyLoopbackForNonAdmin
+}
+
+func (g GatewaySecurityConfig) EffectiveAllowedSchemes() []string {
+	if len(g.AllowedSchemes) > 0 {
+		return g.AllowedSchemes
+	}
+	return []string{"http", "https"}
+}
+
+func (g GatewaySecurityConfig) EffectiveBlockedPorts() []int {
+	if len(g.BlockedPorts) > 0 {
+		return g.BlockedPorts
+	}
+	return DefaultBlockedPorts
 }
 
 type Config struct {
@@ -135,10 +171,11 @@ type Config struct {
 		OAuth2               OAuth2Config  `yaml:"oauth2"`
 		OrgAuth              OrgAuthConfig `yaml:"org_auth"`
 	} `yaml:"auth"`
-	Database DatabaseConfig         `yaml:"database"`
-	Sync     SyncConfig             `yaml:"sync"`
-	Docs     DocsConfig             `yaml:"docs"`
-	Gateways map[string]GatewayItem `yaml:"gateways"`
+	Database        DatabaseConfig         `yaml:"database"`
+	Sync            SyncConfig             `yaml:"sync"`
+	Docs            DocsConfig             `yaml:"docs"`
+	Gateways        map[string]GatewayItem `yaml:"gateways"`
+	GatewaySecurity GatewaySecurityConfig  `yaml:"gateway_security"`
 }
 
 var AppConfig Config
@@ -260,6 +297,18 @@ func applyDefaults() {
 		}
 		AppConfig.Gateways["shield"] = GatewayItem{URL: shieldTargetURL}
 	}
+
+	// 动态网关安全默认值（Q-1：生产环境默认 allow_dev_draft_proxy=false）
+	if AppConfig.GatewaySecurity.DenyLoopbackForNonAdmin == nil {
+		denyLoopback := true
+		AppConfig.GatewaySecurity.DenyLoopbackForNonAdmin = &denyLoopback
+	}
+	if len(AppConfig.GatewaySecurity.AllowedSchemes) == 0 {
+		AppConfig.GatewaySecurity.AllowedSchemes = []string{"http", "https"}
+	}
+	if len(AppConfig.GatewaySecurity.BlockedPorts) == 0 {
+		AppConfig.GatewaySecurity.BlockedPorts = append([]int(nil), DefaultBlockedPorts...)
+	}
 }
 
 var knownModules = map[string]ModuleMeta{
@@ -325,6 +374,11 @@ func GetActiveModules() []ModuleMeta {
 	})
 
 	return modules
+}
+
+// BuildModuleMeta 根据 gateway key 与 YAML 配置补全默认元数据，供基线种子导入与恢复基线复用。
+func BuildModuleMeta(key string, item GatewayItem) ModuleMeta {
+	return buildModuleMeta(key, item)
 }
 
 func buildModuleMeta(key string, item GatewayItem) ModuleMeta {

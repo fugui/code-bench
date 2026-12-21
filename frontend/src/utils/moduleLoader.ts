@@ -1,23 +1,17 @@
 import * as React from 'react';
 import * as ReactDOM from 'react-dom';
 import * as ReactRouterDom from 'react-router-dom';
+import { AUTH_TOKEN_KEY } from '../config';
+import {
+  buildRemoteEntryUrl,
+  createModuleLoaderCache,
+  type LoadRemoteOptions,
+  type ModuleMeta,
+  type RemoteContainer,
+} from './moduleLoaderCore';
 
-export interface RemoteContainer {
-  init: (shareScope: any) => Promise<void> | void;
-  get: (module: string) => Promise<() => any>;
-}
-
-export interface ModuleMeta {
-  key: string;
-  path: string;
-  entry: string;
-  title: string;
-  icon?: string;
-  description?: string;
-  superAdminOnly?: boolean;
-  order?: number;
-  defaultPinned?: boolean;
-}
+export type { LoadRemoteOptions, ModuleMeta, RemoteContainer };
+export { buildRemoteEntryUrl };
 
 export const DEFAULT_FALLBACK_MODULES: ModuleMeta[] = [];
 
@@ -58,65 +52,35 @@ function getSharedScope() {
   return shared.default;
 }
 
-const containerCache = new Map<string, Promise<RemoteContainer>>();
-const moduleCache = new Map<string, Promise<any>>();
+const loader = createModuleLoaderCache(
+  (url) => import(/* @vite-ignore */ url),
+  getSharedScope,
+);
 
-export async function loadRemoteContainer(entryUrl: string): Promise<RemoteContainer> {
-  if (containerCache.has(entryUrl)) {
-    return containerCache.get(entryUrl)!;
-  }
-
-  const promise = (async () => {
-    // 动态拉取远程微前端入口模块
-    const container = (await import(/* @vite-ignore */ entryUrl)) as RemoteContainer;
-
-    if (!container || typeof container.init !== 'function' || typeof container.get !== 'function') {
-      throw new Error(`Remote entry at "${entryUrl}" does not satisfy the Module Federation container contract.`);
-    }
-
-    const sharedScope = getSharedScope();
-    try {
-      await container.init(sharedScope);
-    } catch (err) {
-      console.warn(`[ModuleLoader] container.init warning for "${entryUrl}":`, err);
-    }
-
-    return container;
-  })().catch((err) => {
-    containerCache.delete(entryUrl);
-    throw err;
-  });
-
-  containerCache.set(entryUrl, promise);
-  return promise;
+export function loadRemoteContainer(entryUrl: string, options?: LoadRemoteOptions): Promise<RemoteContainer> {
+  return loader.loadRemoteContainer(entryUrl, options);
 }
 
-export async function loadRemoteModule<T = any>(entryUrl: string, exposePath: string): Promise<T> {
-  const cacheKey = `${entryUrl}::${exposePath}`;
-  if (moduleCache.has(cacheKey)) {
-    return moduleCache.get(cacheKey)!;
-  }
+export function loadRemoteModule<T = any>(
+  entryUrl: string,
+  exposePath: string,
+  options?: LoadRemoteOptions,
+): Promise<T> {
+  return loader.loadRemoteModule<T>(entryUrl, exposePath, options);
+}
 
-  const promise = (async () => {
-    const container = await loadRemoteContainer(entryUrl);
-    const factory = await container.get(exposePath);
-    if (typeof factory !== 'function') {
-      throw new Error(`Factory for "${exposePath}" in "${entryUrl}" is not a function.`);
-    }
-    const mod = factory();
-    return mod;
-  })().catch((err) => {
-    moduleCache.delete(cacheKey);
-    throw err;
-  });
-
-  moduleCache.set(cacheKey, promise);
-  return promise;
+export function invalidateRemoteModule(entryUrl: string): void {
+  loader.invalidateRemoteModule(entryUrl);
 }
 
 export async function fetchActiveModules(): Promise<ModuleMeta[]> {
   try {
-    const res = await fetch('/api/modules', { headers: { 'X-Portal-Request': 'true' } });
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null;
+    const headers: Record<string, string> = {
+      'X-Portal-Request': 'true',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    const res = await fetch('/api/modules', { headers });
     if (!res.ok) {
       throw new Error(`Failed to fetch modules: HTTP ${res.status}`);
     }

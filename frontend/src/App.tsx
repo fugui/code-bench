@@ -30,9 +30,11 @@ import {
   Layers, 
   FileCode,
   Pin,
-  PinOff,
   Search,
-  X
+  X,
+  RefreshCw,
+  PowerOff,
+  SlidersHorizontal
 } from 'lucide-react';
 import Login from './Login';
 import UserManagement from './pages/UserManagement';
@@ -40,14 +42,43 @@ import TeamManagement from './pages/TeamManagement';
 import DeveloperDocs from './pages/DeveloperDocs';
 import FeedbackCenter from './pages/FeedbackCenter';
 import AuditManagement from './pages/AuditManagement';
-import { ToastProvider } from './components/Toast';
+import ModuleManagement from './pages/ModuleManagement';
+import { ToastProvider, useToast } from './components/Toast';
 import { DynamicRemoteApp } from './components/DynamicRemoteApp';
-import { fetchActiveModules, loadRemoteModule, type ModuleMeta } from './utils/moduleLoader';
+import { DevMountDrawer } from './components/DevMountDrawer';
+import {
+  fetchActiveModules,
+  invalidateRemoteModule,
+  loadRemoteModule,
+  type ModuleMeta,
+} from './utils/moduleLoader';
+import {
+  DEV_MODE_UNLOCKED_SESSION_KEY,
+  clearDevOverrides,
+  disableAllDevOverrides,
+  extractDevApiOverrideRules,
+  loadDevOverrides,
+  mergeModulesWithDevOverrides,
+  removeDevOverride,
+  shouldShowDevMountEntry,
+  toggleDevOverride,
+  upsertDevOverride,
+  type DevModuleOverride,
+} from './utils/devOverrides';
 
 // Set global environment flag for federated sub-applications
 (window as any).__POWERED_BY_PORTAL__ = true;
 
-import { ConfirmProvider, UserMenu, setupFetchInterceptor, VersionNotification } from '@code/common';
+import {
+  ConfirmProvider,
+  DEV_OVERRIDE_AUTH_ERROR_EVENT,
+  UserMenu,
+  VersionNotification,
+  registerModulePrefixes,
+  setDevApiOverrides,
+  setupFetchInterceptor,
+  type DevOverrideAuthErrorDetail,
+} from '@code/common';
 
 // Setup unified global fetch interceptor
 setupFetchInterceptor();
@@ -110,7 +141,53 @@ export function getModuleIcon(iconName?: string) {
   return Layers;
 }
 
-function NavLink({ to, icon: Icon, label, activePattern, onClick }: { to: string; icon: any; label: string; activePattern?: RegExp; onClick?: (e: React.MouseEvent) => void }) {
+function renderModuleStatusBadge(mod: ModuleMeta, compact = false) {
+  let label = '';
+  let bg = '';
+  let color = '';
+  if (mod.sourceMode === 'dev-override' || mod.sourceMode === 'dev-virtual') {
+    label = 'DEV';
+    bg = 'rgba(245, 158, 11, 0.16)';
+    color = '#d97706';
+  } else if (mod.stage === 'draft') {
+    label = 'DRAFT';
+    bg = 'rgba(139, 92, 246, 0.15)';
+    color = '#7c3aed';
+  } else if (mod.stage === 'beta') {
+    label = 'BETA';
+    bg = 'rgba(59, 130, 246, 0.15)';
+    color = 'var(--primary-color)';
+  }
+  if (!label) return null;
+  return (
+    <span
+      style={{
+        fontSize: compact ? '0.62rem' : '0.68rem',
+        fontWeight: 700,
+        padding: compact ? '1px 5px' : '2px 6px',
+        borderRadius: '4px',
+        background: bg,
+        color,
+        letterSpacing: '0.3px',
+        flexShrink: 0,
+        lineHeight: 1.35,
+      }}
+      title={
+        mod.sourceMode === 'dev-override'
+          ? '本地浏览器调试覆盖线上模块'
+          : mod.sourceMode === 'dev-virtual'
+          ? '本地浏览器调试虚拟模块'
+          : mod.stage === 'draft'
+          ? '个人服务端草稿'
+          : '灰度验收模块'
+      }
+    >
+      {label}
+    </span>
+  );
+}
+
+function NavLink({ to, icon: Icon, label, activePattern, onClick, badge }: { to: string; icon: any; label: string; activePattern?: RegExp; onClick?: (e: React.MouseEvent) => void; badge?: React.ReactNode }) {
   const location = useLocation();
   const isActive = activePattern 
     ? activePattern.test(location.pathname) 
@@ -127,8 +204,9 @@ function NavLink({ to, icon: Icon, label, activePattern, onClick }: { to: string
       transition: 'all 0.25s ease',
       borderLeft: isActive ? '3px solid var(--primary-color)' : '3px solid transparent'
     }}>
-      <Icon size={20} />
-      <span>{label}</span>
+      <Icon size={20} style={{ flexShrink: 0 }} />
+      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+      {badge}
     </Link>
   );
 }
@@ -325,7 +403,10 @@ function Home({ modules }: { modules: ModuleMeta[] }) {
                       <Icon size={24} />
                     </div>
                     <div>
-                      <h3 style={{ margin: 0, fontSize: '1.2rem', color: 'var(--text-color)', fontWeight: 600 }}>{mod.title}</h3>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <h3 style={{ margin: 0, fontSize: '1.2rem', color: 'var(--text-color)', fontWeight: 600 }}>{mod.title}</h3>
+                        {renderModuleStatusBadge(mod)}
+                      </div>
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', fontFamily: 'monospace', marginTop: '2px' }}>
                         {mod.path}
                       </div>
@@ -468,6 +549,7 @@ function ModuleNavSection({
         to={modPath}
         icon={Icon}
         label={module.title}
+        badge={renderModuleStatusBadge(module, true)}
         activePattern={new RegExp(`^${modPath}`)}
         onClick={(e) => {
           if (location.pathname.startsWith(modPath)) {
@@ -550,12 +632,100 @@ function ModuleNavSection({
   );
 }
 
-function MainLayout({ children, modules }: { children: React.ReactNode; modules: ModuleMeta[] }) {
+interface MainLayoutProps {
+  children: React.ReactNode;
+  modules: ModuleMeta[];
+  serverModules: ModuleMeta[];
+  devOverrides: DevModuleOverride[];
+  devReloadNonces: Record<string, number>;
+  onUpsertDevOverride: (item: DevModuleOverride) => void;
+  onToggleDevOverride: (key: string, enabled: boolean) => void;
+  onRemoveDevOverride: (key: string) => void;
+  onDisableAllDevOverrides: () => void;
+  onClearAllDevOverrides: () => void;
+  onReloadDevModule: (item: DevModuleOverride) => void;
+  onReloadAllDevModules: () => void;
+  onModulesRefresh: () => void;
+}
+
+function MainLayout({
+  children,
+  modules,
+  serverModules,
+  devOverrides,
+  devReloadNonces,
+  onUpsertDevOverride,
+  onToggleDevOverride,
+  onRemoveDevOverride,
+  onDisableAllDevOverrides,
+  onClearAllDevOverrides,
+  onReloadDevModule,
+  onReloadAllDevModules,
+  onModulesRefresh,
+}: MainLayoutProps) {
   const location = useLocation();
   const navigate = useNavigate();
+  const { showToast } = useToast();
   const [moduleMenus, setModuleMenus] = React.useState<Record<string, { items: any[]; groups: any[] }>>({});
   const [collapsedState, setCollapsedState] = React.useState<Record<string, boolean>>({});
+  const [devDrawerOpen, setDevDrawerOpen] = React.useState(false);
+  const [devSessionUnlocked, setDevSessionUnlocked] = React.useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(DEV_MODE_UNLOCKED_SESSION_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const prevModuleRef = React.useRef<string>('');
+  const lastDevAuthToastRef = React.useRef<Record<string, number>>({});
+
+  // Q-3: 支持 ?dev=1 URL 参数与 Ctrl+Shift+D / Cmd+Shift+D 快捷键激活开发者调试入口
+  React.useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get('dev') === '1') {
+      setDevSessionUnlocked(true);
+      try {
+        sessionStorage.setItem(DEV_MODE_UNLOCKED_SESSION_KEY, 'true');
+      } catch {
+        // ignore
+      }
+    }
+  }, [location.search]);
+
+  React.useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        setDevSessionUnlocked(true);
+        try {
+          sessionStorage.setItem(DEV_MODE_UNLOCKED_SESSION_KEY, 'true');
+        } catch {
+          // ignore
+        }
+        setDevDrawerOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // 监听 Dev Override 401 登出隔离事件，弹出非侵入式告警 Toast
+  React.useEffect(() => {
+    const handleDevAuthError = (evt: Event) => {
+      const detail = (evt as CustomEvent<DevOverrideAuthErrorDetail>).detail;
+      const prefix = detail?.prefix || 'dev';
+      const now = Date.now();
+      const lastTs = lastDevAuthToastRef.current[prefix] || 0;
+      if (now - lastTs < 5000) return;
+      lastDevAuthToastRef.current[prefix] = now;
+      showToast(
+        `本地调试模块 [${prefix}] 返回 401，已保留门户登录态。请检查目标服务 jwt_secret 是否与当前门户一致。`,
+        'warning',
+      );
+    };
+    window.addEventListener(DEV_OVERRIDE_AUTH_ERROR_EVENT, handleDevAuthError);
+    return () => window.removeEventListener(DEV_OVERRIDE_AUTH_ERROR_EVENT, handleDevAuthError);
+  }, [showToast]);
 
   React.useEffect(() => {
     const activeMod = modules.find(m => location.pathname === m.path || location.pathname.startsWith(m.path + '/'));
@@ -716,7 +886,11 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
     const unsubs: Array<() => void> = [];
 
     modules.forEach((mod) => {
-      loadRemoteModule(mod.entry, './menu')
+      const reloadNonce = devReloadNonces[mod.key] || 0;
+      loadRemoteModule(mod.entry, './menu', {
+        cacheBust: Boolean(mod.cacheBust),
+        nonce: reloadNonce > 0 ? reloadNonce : undefined,
+      })
         .then((menuMod) => {
           const updateMenu = (cfg: any) => {
             let groups: any[] = [];
@@ -790,7 +964,7 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
       unsubs.forEach((fn) => fn());
       window.removeEventListener('shield-task-types-changed', handleShieldChanged);
     };
-  }, [modules, user]);
+  }, [modules, user, devReloadNonces]);
 
   let userRoles: string[] = [];
   if (user) {
@@ -903,8 +1077,28 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
     );
   }
 
+  const activeDevOverrides = React.useMemo(
+    () => devOverrides.filter((o) => o.enabled),
+    [devOverrides],
+  );
+
+  const showDevMountEntry = shouldShowDevMountEntry({
+    user,
+    search: location.search,
+    isDevBuild: import.meta.env.DEV,
+    sessionUnlocked: devSessionUnlocked,
+    hasActiveOverrides: activeDevOverrides.length > 0,
+  });
+
   if (!user && location.pathname !== '/oauth2/callback') {
-    return <Login onLoginSuccess={loadUser} />;
+    return (
+      <Login
+        onLoginSuccess={() => {
+          loadUser();
+          onModulesRefresh();
+        }}
+      />
+    );
   }
 
   return (
@@ -1063,6 +1257,7 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
               </div>
               {canManageTeams && (
                 <>
+                  <NavLink to="/admin/modules" icon={Layers} label="微应用管理" activePattern={/^\/admin\/modules/} onClick={collapseAll} />
                   <NavLink to="/admin/teams" icon={Users} label="团队与代码仓" activePattern={/^\/admin\/teams/} onClick={collapseAll} />
                   <NavLink to="/admin/users" icon={UserCheck} label="用户管理" activePattern={/^\/admin\/users/} onClick={collapseAll} />
                 </>
@@ -1102,6 +1297,7 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
               if (pathname === '/') return '首页';
               if (pathname.startsWith('/docs')) return '开发人员手册';
               if (pathname.startsWith('/feedback')) return '产品改进与建议反馈中心';
+              if (pathname.startsWith('/admin/modules')) return '微应用管理';
               if (pathname.startsWith('/admin/teams')) return '团队与代码仓管理';
               if (pathname.startsWith('/admin/users')) return '用户管理';
               if (pathname.startsWith('/admin/audit')) return '全局操作审计';
@@ -1166,8 +1362,60 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
 
             <div style={{ width: '1px', height: '24px', background: 'var(--border-color)' }} />
 
+            {showDevMountEntry && (
+              <button
+                type="button"
+                onClick={() => setDevDrawerOpen(true)}
+                title="开发者调试挂载 (Ctrl+Shift+D)"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.35rem',
+                  height: '36px',
+                  padding: '0 0.7rem',
+                  borderRadius: '8px',
+                  border: activeDevOverrides.length > 0 ? '1px solid rgba(245, 158, 11, 0.55)' : '1px solid var(--border-color)',
+                  background: activeDevOverrides.length > 0 ? 'rgba(245, 158, 11, 0.12)' : 'var(--bg-color)',
+                  color: activeDevOverrides.length > 0 ? '#d97706' : 'var(--text-secondary)',
+                  fontSize: '0.78rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                <Code2 size={15} />
+                <span>调试挂载</span>
+                {activeDevOverrides.length > 0 && (
+                  <span style={{
+                    fontSize: '0.68rem',
+                    padding: '0 5px',
+                    borderRadius: '999px',
+                    background: '#d97706',
+                    color: '#fff',
+                  }}>
+                    {activeDevOverrides.length}
+                  </span>
+                )}
+              </button>
+            )}
+
             {user ? (
-              <UserMenu user={user} onLogout={handleLogout} />
+              <UserMenu
+                user={user}
+                onLogout={handleLogout}
+                extraDropdownItems={
+                  showDevMountEntry ? (
+                    <button
+                      type="button"
+                      className="code-user-menu-item"
+                      onClick={() => setDevDrawerOpen(true)}
+                    >
+                      <SlidersHorizontal size={16} />
+                      开发者调试挂载
+                      {activeDevOverrides.length > 0 ? ` (${activeDevOverrides.length})` : ''}
+                    </button>
+                  ) : undefined
+                }
+              />
             ) : (
               <Link 
                 to="/shield/login" 
@@ -1184,10 +1432,51 @@ function MainLayout({ children, modules }: { children: React.ReactNode; modules:
           </div>
         </header>
 
+        {activeDevOverrides.length > 0 && (
+          <div className="dev-mode-banner">
+            <div className="dev-mode-banner-info">
+              <strong style={{ color: '#d97706' }}>DEV 调试模式已激活</strong>
+              <span>
+                当前浏览器生效 {activeDevOverrides.length} 个本地模块：
+                <code>{activeDevOverrides.map((o) => o.key).join(', ')}</code>
+                （仅对自己可见，不影响他人）
+              </span>
+            </div>
+            <div className="dev-mode-banner-actions">
+              <button type="button" className="dev-mount-btn" onClick={() => setDevDrawerOpen(true)}>
+                <SlidersHorizontal size={12} />
+                配置
+              </button>
+              <button type="button" className="dev-mount-btn" onClick={onReloadAllDevModules}>
+                <RefreshCw size={12} />
+                重载模块
+              </button>
+              <button type="button" className="dev-mount-btn dev-mount-btn--danger" onClick={onDisableAllDevOverrides}>
+                <PowerOff size={12} />
+                一键关闭全部
+              </button>
+            </div>
+          </div>
+        )}
+
         <main className="portal-content">
           {children}
         </main>
       </div>
+
+      <DevMountDrawer
+        open={devDrawerOpen}
+        onClose={() => setDevDrawerOpen(false)}
+        overrides={devOverrides}
+        serverModules={serverModules}
+        onUpsert={onUpsertDevOverride}
+        onToggle={onToggleDevOverride}
+        onRemove={onRemoveDevOverride}
+        onDisableAll={onDisableAllDevOverrides}
+        onClearAll={onClearAllDevOverrides}
+        onReloadModule={onReloadDevModule}
+        onReloadAll={onReloadAllDevModules}
+      />
     </div>
     </PinnedContext.Provider>
     </AuthContext.Provider>
@@ -1246,22 +1535,120 @@ function ModuleRouteGuard({ isSuperAdminOnly, children }: { isSuperAdminOnly: bo
 }
 
 export default function App() {
-  const [modules, setModules] = React.useState<ModuleMeta[]>([]);
+  const [serverModules, setServerModules] = React.useState<ModuleMeta[]>([]);
+  const [devOverrides, setDevOverrides] = React.useState<DevModuleOverride[]>(() => loadDevOverrides());
+  const [devReloadNonces, setDevReloadNonces] = React.useState<Record<string, number>>({});
+
+  const refreshServerModules = React.useCallback(() => {
+    fetchActiveModules().then(setServerModules);
+  }, []);
 
   React.useEffect(() => {
-    fetchActiveModules().then(setModules);
+    refreshServerModules();
+    window.addEventListener('auth-change', refreshServerModules);
+    window.addEventListener('portal-modules-changed', refreshServerModules);
+    return () => {
+      window.removeEventListener('auth-change', refreshServerModules);
+      window.removeEventListener('portal-modules-changed', refreshServerModules);
+    };
+  }, [refreshServerModules]);
+
+  const modules = React.useMemo(
+    () => mergeModulesWithDevOverrides(serverModules, devOverrides),
+    [serverModules, devOverrides],
+  );
+
+  // 同步动态模块前缀与本地调试 API 改写规则至 @code/common 全局 fetch 拦截器
+  React.useEffect(() => {
+    registerModulePrefixes(modules.map((m) => m.key));
+    setDevApiOverrides(extractDevApiOverrideRules(devOverrides));
+  }, [modules, devOverrides]);
+
+  const bumpReloadNonce = React.useCallback((keys: string[]) => {
+    const now = Date.now();
+    setDevReloadNonces((prev) => {
+      const next = { ...prev };
+      for (const k of keys) {
+        next[k] = now;
+      }
+      return next;
+    });
   }, []);
+
+  const handleUpsertDevOverride = React.useCallback((item: DevModuleOverride) => {
+    const next = upsertDevOverride(item);
+    setDevOverrides(next);
+    invalidateRemoteModule(item.entryUrl);
+    if (item.enabled) {
+      bumpReloadNonce([item.key]);
+    }
+  }, [bumpReloadNonce]);
+
+  const handleToggleDevOverride = React.useCallback((key: string, enabled: boolean) => {
+    const current = devOverrides.find((o) => o.key === key);
+    if (current) {
+      invalidateRemoteModule(current.entryUrl);
+    }
+    setDevOverrides(toggleDevOverride(key, enabled));
+    bumpReloadNonce([key]);
+  }, [devOverrides, bumpReloadNonce]);
+
+  const handleRemoveDevOverride = React.useCallback((key: string) => {
+    const current = devOverrides.find((o) => o.key === key);
+    if (current) {
+      invalidateRemoteModule(current.entryUrl);
+    }
+    setDevOverrides(removeDevOverride(key));
+    bumpReloadNonce([key]);
+  }, [devOverrides, bumpReloadNonce]);
+
+  const handleDisableAllDevOverrides = React.useCallback(() => {
+    devOverrides.forEach((o) => invalidateRemoteModule(o.entryUrl));
+    setDevOverrides(disableAllDevOverrides());
+    bumpReloadNonce(devOverrides.map((o) => o.key));
+  }, [devOverrides, bumpReloadNonce]);
+
+  const handleClearAllDevOverrides = React.useCallback(() => {
+    devOverrides.forEach((o) => invalidateRemoteModule(o.entryUrl));
+    setDevOverrides(clearDevOverrides());
+    bumpReloadNonce(devOverrides.map((o) => o.key));
+  }, [devOverrides, bumpReloadNonce]);
+
+  const handleReloadDevModule = React.useCallback((item: DevModuleOverride) => {
+    invalidateRemoteModule(item.entryUrl);
+    bumpReloadNonce([item.key]);
+  }, [bumpReloadNonce]);
+
+  const handleReloadAllDevModules = React.useCallback(() => {
+    const active = devOverrides.filter((o) => o.enabled);
+    active.forEach((o) => invalidateRemoteModule(o.entryUrl));
+    bumpReloadNonce(active.map((o) => o.key));
+  }, [devOverrides, bumpReloadNonce]);
 
   return (
     <BrowserRouter>
       <ConfirmProvider>
         <ToastProvider>
-          <MainLayout modules={modules}>
+          <MainLayout
+            modules={modules}
+            serverModules={serverModules}
+            devOverrides={devOverrides}
+            devReloadNonces={devReloadNonces}
+            onUpsertDevOverride={handleUpsertDevOverride}
+            onToggleDevOverride={handleToggleDevOverride}
+            onRemoveDevOverride={handleRemoveDevOverride}
+            onDisableAllDevOverrides={handleDisableAllDevOverrides}
+            onClearAllDevOverrides={handleClearAllDevOverrides}
+            onReloadDevModule={handleReloadDevModule}
+            onReloadAllDevModules={handleReloadAllDevModules}
+            onModulesRefresh={refreshServerModules}
+          >
             <Routes>
               <Route path="/" element={<Home modules={modules} />} />
               <Route path="/docs/*" element={<DeveloperDocs />} />
               <Route path="/feedback/*" element={<FeedbackCenter />} />
               <Route path="/oauth2/callback" element={<OAuthCallback />} />
+              <Route path="/admin/modules" element={<ModuleManagement />} />
               <Route path="/admin/users" element={<UserManagement />} />
               <Route path="/admin/audit" element={<AuditManagement />} />
               <Route path="/admin/teams" element={<TeamManagement />} />
@@ -1281,6 +1668,9 @@ export default function App() {
                           moduleKey={mod.key}
                           title={mod.title}
                           isEmbedded={true}
+                          cacheBust={Boolean(mod.cacheBust)}
+                          reloadNonce={devReloadNonces[mod.key] || 0}
+                          onReload={() => bumpReloadNonce([mod.key])}
                         />
                       </ModuleRouteGuard>
                     }

@@ -3,17 +3,15 @@ package main
 import (
 	"context"
 	"embed"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"strings"
 
 	"code-bench/database"
+	"code-bench/gateway"
 	"code-bench/handlers"
 	"code-bench/models"
 	commonAudit "code-common/backend/audit"
@@ -50,6 +48,13 @@ func main() {
 	// 初始化系统全局操作审计引擎
 	commonAudit.Init(database.DB)
 
+	// 初始化无锁热更新动态反向代理引擎（ADR-04 4.3）
+	gwRouter := gateway.NewRouter(models.AppConfig.Server.GinLog)
+	if err := gwRouter.ReloadFromDB(database.DB); err != nil {
+		log.Fatalf("Failed to initialize dynamic gateway snapshot: %v", err)
+	}
+	handlers.SetGatewayRouter(gwRouter)
+
 	// 3. 启动统一服务器
 	err := commonServer.Run(commonServer.Options{
 		ServiceName:       "code-bench Portal",
@@ -61,6 +66,7 @@ func main() {
 		IdleTimeout:       models.AppConfig.Server.IdleTimeout,
 		MaxHeaderBytes:    models.AppConfig.Server.MaxHeaderBytes,
 		FrontendFS:        &frontendFS,
+		ExtraNoRoute:      gwRouter.HandleNoRoute,
 		CustomMiddlewares: []gin.HandlerFunc{
 			commonAudit.Middleware("bench"),
 			gin.CustomRecovery(func(c *gin.Context, err any) {
@@ -81,37 +87,6 @@ func main() {
 			_ = commonAudit.Close(ctx)
 		},
 		RegisterRoutes: func(r *gin.Engine) {
-			// Setup built-in dynamic reverse proxies for sub microservices
-			for prefix, item := range models.AppConfig.Gateways {
-				target, err := url.Parse(item.URL)
-				if err != nil {
-					log.Fatalf("Invalid target URL for prefix %s: %v", prefix, err)
-				}
-				proxy := httputil.NewSingleHostReverseProxy(target)
-				proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-					if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "context canceled") {
-						return
-					}
-					log.Printf("[Proxy Error] %v", err)
-					w.WriteHeader(http.StatusBadGateway)
-				}
-				p := prefix
-				forwardHandler := func(c *gin.Context) {
-					// 反向代理微服务请求，由目标微服务自身审计中间件负责记录，bench 网关层跳过
-					commonAudit.Skip(c)
-					if models.AppConfig.Server.GinLog {
-						log.Printf("[Proxy] Forwarding request %s %s to %s", c.Request.Method, c.Request.URL.Path, p)
-					}
-					proxy.ServeHTTP(c.Writer, c.Request)
-				}
-				r.Any("/"+p+"/api", forwardHandler)
-				r.Any("/"+p+"/api/*path", forwardHandler)
-				r.Any("/"+p+"/v1", forwardHandler)
-				r.Any("/"+p+"/v1/*path", forwardHandler)
-				r.Any("/"+p+"/assets/*path", forwardHandler)
-				r.Any("/"+p+"/remoteEntry.js", forwardHandler)
-			}
-
 			// Register Core APIs (Unprotected)
 			api := r.Group("/api")
 			{
@@ -208,6 +183,18 @@ func main() {
 				apiProtected.POST("/feedbacks", handlers.CreateFeedback)
 				apiProtected.POST("/feedbacks/upload", handlers.UploadFeedbackImage)
 				apiProtected.PATCH("/feedbacks/:id", handlers.UpdateFeedback)
+
+				// Dynamic Portal Modules Admin APIs (ADR-04)
+				adminModules := apiProtected.Group("/admin/modules")
+				{
+					adminModules.GET("", handlers.ListAdminModules)
+					adminModules.POST("", handlers.CreateAdminModule)
+					adminModules.POST("/probe", handlers.ProbeModule)
+					adminModules.PATCH("/:id", handlers.UpdateAdminModule)
+					adminModules.PATCH("/:id/stage", handlers.UpdateAdminModuleStage)
+					adminModules.DELETE("/:id", handlers.DeleteAdminModule)
+					adminModules.POST("/:id/restore-baseline", handlers.RestoreBaselineModule)
+				}
 
 				// Global Operation Audit APIs
 				apiProtected.GET("/audit-logs", handlers.GetAuditLogs)
