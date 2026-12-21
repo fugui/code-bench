@@ -1,6 +1,6 @@
 # CodeBench 开发者综合工作台 (Portal) 🖥️
 
-> **当前版本**：`v0.6.0`
+> **当前版本**：`v0.7.0`
 
 CodeBench 是面向研发效能与安全管理的一站式综合工作台主应用容器（Host）。项目采用**微前端（Micro-frontends）模块联邦**与**插件化运行时动态加载**架构进行设计，聚合了包括代码质量管理（Code Shield）、持续构建流水线（Code Pipeline）、接口文稿（Code Proto）、产品数据管理（Code PDM）以及企业级大模型 AI 网关（Code Gate）等子系统模块。
 
@@ -14,7 +14,8 @@ CodeBench 采用**微前端宿主（Host）与插件化架构**，将多个异�
 
 *   **宿主主应用 (Host)**：`code-bench` 负责整体布局、全局路由导航、暗黑/明亮主题切换、系统账户、团队组织架构、代码仓全生命周期管理与全局操作审计中心。
 *   **插件化运行时动态加载 (Dynamic Remote Modules)**：告别静态写死模块联邦，采用插件化运行时动态加载机制。宿主通过 `/api/modules` 接口动态拉取配置，由前端 `moduleLoader` 按需加载并解析子应用容器（`remoteEntry.js`）。子系统实现**即插即用（Plug & Play）与零代码接入**，并支持 `superAdminOnly` 权限控制（如 AI 网关开发期仅超级管理员可见）以及子应用专项二级菜单的动态订阅。
-*   **统一网关与透明代理 (Gateway & Reverse Proxy)**：后端内置高性能反向代理机制，将前端发往主应用的子系统 API 请求（如 `/shield/*`、`/pipeline/*`、`/proto/*`、`/pdm/*`、`/gate/*`）透明分流转发给后台对应的独立微服务，自动跳过网关层冗余审计，并对客户端主动断开连接进行静默容错。
+*   **动态注册中心与无锁热更新网关 (Dynamic Registry & Lock-Free Proxy)**：以数据库 `portal_modules` 表为唯一事实源（`config.yaml` `gateways` 仅作首次启动基线种子，不覆盖 DB 已有记录），配合 `ExtraNoRoute` + `atomic.Pointer` 无锁快照反向代理，支持免改配置、免重启灰度发布与精确子路径白名单转发（保护 SPA F5 刷新）；内置 `gateway_security` SSRF 防护与保留字黑名单。
+*   **开发者本地调试挂载（模式 2A / Dev Override）**：支持通过受控入口（研发/管理员角色，或 `?dev=1` / `Ctrl+Shift+D`）在本人浏览器挂载全新开发模块或覆盖存量模块，配合 `@code/common` 拦截器实现 `401` 登出隔离与 `cacheBust` 一键重载。
 
 ---
 
@@ -31,8 +32,10 @@ CodeBench 采用**微前端宿主（Host）与插件化架构**，将多个异�
 
 ## 🌟 核心功能模块
 
-### 1. 插件化微前端与 AI 网关集成 (Micro-Frontends & AI Gate)
-- **零代码即插即用接入**：支持在 `config.yaml` 的 `gateways` 节点中以简写 URL 或完整对象配置注册子系统，自定义菜单标题、Lucide 图标、工作台卡片描述及权限标记，无需修改任何前端代码即可上线新系统。
+### 1. 动态微前端注册中心、开发者调试挂载与 AI 网关 (ADR-04 & AI Gate)
+- **零重启全生命周期管理 (`/admin/modules`)**：支持在管理后台新建、编辑、停用子应用，按 `draft` → `beta`（用户/部门子树白名单灰度）→ `published` → `disabled` 流转，提供一键连通性探测（`/api/health`、`/api/version`、`remoteEntry.js` + CORS）与显式「恢复基线」（Q-2）。
+- **开发者本机调试挂载（模式 2A）**：配置仅驻留当前浏览器 `localStorage`，零影响他人；`DEV` / `DRAFT` / `BETA` 徽标清晰区分状态；目标服务返回 `401` 不清退门户登录态。
+- **兼容存量 `config.yaml` 基线种子**：既有 `gateways` 配置启动时幂等导入 `portal_modules`，绝不覆盖后台变更。
 - **集成企业级大模型 AI 网关 (`code-gate`)**：支持协议感知直通路由、Prompt KV Cache 亲和加速与算力治理管控，支持配置开发期仅超级管理员可见。
 - **专项二级菜单动态订阅**：支持运行时订阅子系统（如 Shield 专项分析报告）内部菜单变更，实现工作台侧边栏与微应用内部视图的深度联动。
 
@@ -222,6 +225,20 @@ code-bench/
 ---
 
 ## 🏷️ 版本历史
+
+### v0.7.0 (2026-12-21)
+*   **动态微前端注册中心与无锁热更新网关（ADR-04 Phase 2）**：
+    - 新增 `portal_modules` 表（兼容 SQLite 单测）与 `config.yaml` 基线种子幂等导入（DB 为唯一事实源，重启绝不覆盖，提供显式「恢复基线」Q-2）；
+    - 新增 `gateway/` 无锁热更新反代引擎（`atomic.Pointer` 快照挂载至 `ExtraNoRoute`，移除启动期静态代理循环），严格执行 `/api`、`/v1`、`/assets/*`、`/remoteEntry.js` 子路径白名单以保护 SPA F5 刷新，并保持 `commonAudit.Skip(c)`；
+    - 落地 `gateway_security` SSRF 防护（默认 `allow_dev_draft_proxy: false` Q-1、协议/userinfo/DNS/IPv4-mapped IPv6/元数据网段/禁用端口/非管理员 loopback/重定向防护）与全局唯一 `key` 保留字拦截（Q-4）；
+    - 升级 `GET /api/modules` 支持可选 JWT、用户/部门子树白名单（复用 `depttree`）过滤并严禁泄露上游内网 `url`；新增完整 `/api/admin/modules` 接口与 `/admin/modules` 管理页（含并行 `/probe` 探测与审计留痕）。
+*   **开发者本地调试挂载（ADR-04 Phase 1 / 模式 2A）**：
+    - 新增 `DevMountDrawer`、`devOverrides` 与 `moduleLoader` 缓存清理/`cacheBust` 重载能力，支持按研发/管理员角色或 `?dev=1` / `Ctrl+Shift+D` 受控唤出（Q-3）；
+    - 联动 `@code/common` `fetchInterceptor` 实现动态前缀注册、本地 API 改写与 `401` 登出隔离告警；侧边栏与首页卡片区分 `DEV` / `DRAFT` / `BETA` 徽标。
+*   **代码仓单向治理与三端架构联动（ADR-03）**：
+    - 支持 `code-pipeline` 托管仓单向同步、架构元素树与关联代码仓/子目录路径同行联动展示。
+*   **iData 组织人事树同步**：
+    - 支持 SSO 登录驱动自动反查同步多级部门与部门负责人。
 
 ### v0.6.0 (2026-09-12)
 *   **🧩 插件化微前端运行时动态加载与零代码接入**：
