@@ -2,7 +2,7 @@
 
 - **文档编号**：`04-dynamic-microfrontend-registry-and-dev-mount.md`
 - **日期**：2026-12-21
-- **状态**：`Proposed（待架构师评审 — v1.0）`
+- **状态**：`Accepted（已评审定稿 — v1.1）`
 - **主责仓库**：`code-bench`（`portal_modules` 表与唯一 DDL 归口、无锁热更新动态反向代理网关、可选鉴权 `/api/modules`、后台微应用管理 UI、前端本地调试挂载面板）、`code-common`（`frontend/src/utils/fetchInterceptor.ts` 动态前缀注册、本地调试 API 改写与 Dev `401` 登出隔离）
 - **兼容/零破坏核查仓库**：`code-shield`、`code-pipeline`、`code-pdm`、`code-archdoc`、`code-contract`、`code-markdocx`、`code-template`
 - **关联文档**：[01-子系统微前端插件化开发接入指南.md](../01-子系统微前端插件化开发接入指南.md)、[ADR-03 代码仓单向治理流与三端架构关联联动](03-repo-unidirectional-sync-and-arch-linkage.md)
@@ -12,6 +12,7 @@
 | 版本 | 日期 | 修订说明 |
 | :--- | :--- | :--- |
 | **v1.0** | 2026-12-21 | 初稿提案（`Proposed`）：针对「正式应用免改配置持续展示」与「开发期间个人挂载调试」双轨需求，提出 `portal_modules` 动态注册中心 + `ExtraNoRoute` 无锁热更新网关 + 前端 Dev Override（含 `401` 登出隔离）与服务端 `draft/beta` 双模式互补方案，明确 SSRF 防护、保留路径与 SPA 刷新边界，列出跨仓影响与待评审决策项。 |
+| **v1.1** | 2026-12-21 | **合入评审决议定稿（`Accepted`）**：Q-1 ~ Q-5 全部按提案推荐结论拍板定稿，确立 Phase 1 / Phase 2 实施基线（生产环境默认关闭普通开发者服务端草稿代理、以 DB 为唯一事实源并提供「恢复基线」入口、生产环境 Dev Override 按研发角色或 `?dev=1`/快捷键显式触发、服务端 `key` 全局唯一禁建同名草稿、Phase 2 后单拆 ADR-05 推进 `RS256 + JWKS`）。 |
 
 ---
 
@@ -140,7 +141,7 @@ const (
 
 type PortalModule struct {
 	ID                uint           `gorm:"primaryKey" json:"id"`
-	Key               string         `gorm:"size:32;uniqueIndex;not null" json:"key"` // 路由标识，正则 ^[a-z][a-z0-9_-]{1,31}$
+	Key               string         `gorm:"size:32;uniqueIndex;not null" json:"key"` // 全局唯一路由标识（Q-4 已定稿：严禁创建同名草稿），正则 ^[a-z][a-z0-9_-]{1,31}$
 	URL               string         `gorm:"size:512;not null" json:"url"`            // 上游基准地址，如 http://127.0.0.1:8090
 	Title             string         `gorm:"size:128;not null" json:"title"`
 	Icon              string         `gorm:"size:64;default:'Layers'" json:"icon"`
@@ -169,7 +170,7 @@ func (PortalModule) TableName() string {
 #### 4.2.2 `config.yaml` 平滑迁移与种子策略
 
 1. **启动幂等导入基线**：服务启动完成 `AutoMigrate` 后，遍历 `AppConfig.Gateways`；对 DB 中**尚未存在相同 `key`** 的记录，补全 `knownModules` 默认元数据后写入 `portal_modules`（`source='config'`, `stage='published'`, `visibility='public'`）。
-2. **DB 为唯一事实源**：若 DB 中已存在该 `key`，启动时**不覆盖** DB 记录（避免重启回滚管理员在 UI 中所做的启停、改地址或排序调整）。如需强制将某项配置重置回 `config.yaml`，可在管理界面提供“恢复基线”操作（或在 Phase 2 评审 Q-2 确认最终裁决策略）。
+2. **DB 为唯一事实源（Q-2 已定稿）**：若 DB 中已存在该 `key`，启动时**绝不覆盖** DB 记录（避免重启回滚管理员在 UI 中所做的启停、改地址或排序调整）。如需强制将某项配置重置回 `config.yaml`，管理界面提供显式「恢复基线」按钮（触发 `POST` / 审计记录，不做静默覆盖）。
 3. **零配置兜底**：存量环境升级无需手工写 SQL 或改 `config.yaml` 即可无缝过渡。
 
 ---
@@ -231,7 +232,7 @@ login, logout, health, version, static, public, favicon.svg, version.json
 
 ```yaml
 gateway_security:
-  allow_dev_draft_proxy: true        # 是否允许普通开发者创建 draft 服务端代理（生产环境建议设为 false）
+  allow_dev_draft_proxy: false       # Q-1 已定稿：生产环境默认 false（仅管理员操作服务端代理，普通开发者用模式 2A）；开发/测试环境显式设为 true 开启模式 2B
   deny_loopback_for_non_admin: true  # 非管理员禁止提交 127.0.0.1 / localhost / ::1 作为服务端上游
   allowed_schemes: ["http", "https"] # 仅允许 http / https 协议
   allowed_cidrs: []                  # 为空表示不额外收窄内网网段（仅拦截危险网段）；生产可收窄至指定 VPC/IDC CIDR
@@ -266,7 +267,7 @@ gateway_security:
 | 接口 | 方法 | 权限要求 | 说明与审计 |
 | :--- | :---: | :--- | :--- |
 | `/api/admin/modules` | `GET` | `bench_admin` / `super_admin`（或支持 `?mine=true` 供开发者查看本人草稿） | 返回完整模块配置（含 `url`、白名单、来源、最近探测状态与版本） |
-| `/api/admin/modules` | `POST` | 正式/灰度：`bench_admin` / `super_admin`；<br>个人草稿（`stage='draft', visibility='owner_only'`）：受 `gateway_security.allow_dev_draft_proxy` 控制 | 校验 `key` 规则与保留字、SSRF 校验；落库后原子刷新网关快照；写 `commonAudit` |
+| `/api/admin/modules` | `POST` | 正式/灰度：`bench_admin` / `super_admin`；<br>个人草稿（`stage='draft', visibility='owner_only'`）：受 `gateway_security.allow_dev_draft_proxy` 控制（Q-1 已定稿：生产默认关闭） | 校验 `key` 规则、保留字与全局唯一性（Q-4 已定稿：严禁与正式模块同名草稿，覆盖存量模块统一走模式 2A）；SSRF 校验；落库后原子刷新网关快照；写 `commonAudit` |
 | `/api/admin/modules/:id` | `PATCH` | `bench_admin` / `super_admin`；或本人仅可编辑自己的 `draft` | 变更 `url` 前再次执行 SSRF 校验；禁止通过编辑绕过权限直接将 `draft` 改为 `published`；刷新网关快照并记 Diff 审计 |
 | `/api/admin/modules/:id/stage` | `PATCH` | `draft -> beta`：`bench_admin` / `super_admin`（可选放开给 Owner）；<br>`beta/draft -> published` 及 `disabled`：**仅 `bench_admin` / `super_admin`** | 生命周期流转与可见性同步更新；流转至 `published` 时建议提示并展示最近一次 `/probe` 探测结果；写 `P0`/`P1` 审计 |
 | `/api/admin/modules/:id` | `DELETE` | `bench_admin` / `super_admin`；或本人删除自己的 `draft` | 删除记录并实时从网关快照摘除；记审计 |
@@ -360,7 +361,7 @@ sequenceDiagram
 
 #### 4.5.5 前端交互规范与模板配套
 
-- **用户菜单入口**：在右上角用户菜单新增「开发者调试挂载」入口，弹层使用 `@code/common` 的 `<Drawer>` / `<Modal>` 组件（严格遵守仓库 `OverlayGuard` 规范，禁止手写 `position: fixed` 遮罩或硬编码高位 `z-index`）。
+- **用户菜单入口（Q-3 已定稿）**：在右上角用户菜单新增「开发者调试挂载」入口；生产环境默认仅对具备研发角色，或显式通过 URL 参数 `?dev=1` / 快捷键激活的用户显示，避免普通非研发业务用户误触。面板内醒目标注“仅在当前浏览器生效、不影响他人”及调试目标 `jwt_secret` 安全提醒。弹层使用 `@code/common` 的 `<Drawer>` / `<Modal>` 组件（严格遵守仓库 `OverlayGuard` 规范，禁止手写 `position: fixed` 遮罩或硬编码高位 `z-index`）。
 - **状态视觉徽标**：侧边栏与首页卡片清晰区分 `DEV`（本地浏览器覆盖/挂载）、`DRAFT`（个人服务端草稿）、`BETA`（灰度验收中）与正式模块。
 - **后台管理页面**：在「系统管理」分组下新增 `/admin/modules`（微应用管理），支持列表检索、阶段过滤、新增/编辑抽屉、白名单（用户/部门树）配置、一键连通性探测（展示 `health`、`version`、`remoteEntry.js` 及 CORS 校验结果）与状态流转按钮。
 - **开发体验提示**：由于 `@originjs/vite-plugin-federation` 在 `vite dev` 下默认不实时输出 `remoteEntry.js`，建议在 `code-template` 补充 `npm run dev:remote`（`vite build --watch` 并行启动 Go 后端或静态预览服务）说明与脚本，降低本地联调成本。
@@ -411,21 +412,18 @@ sequenceDiagram
 ### Phase 3：按需演进（后续独立排期）
 - 后台定时健康巡检（周期探测活跃模块状态与版本号并在管理页聚合告警）；
 - 子应用启动自动注册与心跳 API（`source='registry'`，适配容器化动态扩缩容）；
-- 独立 ADR 推进 `RS256` / `EdDSA` + `/.well-known/jwks.json` 非对称 JWT 验签改造。
+- Phase 1/2 沿用 `HS256` 共享密钥体系零改造；Phase 2 完成后**单独拆分 ADR-05** 推进 `RS256` / `EdDSA` + `/.well-known/jwks.json` 非对称 JWT 验签改造（Q-5 已定稿）。
 
 ---
 
-## 8. 待架构师评审拍板事项 (Open Decisions for Architect Review)
+## 8. 架构评审决议记录 (Review Decisions)
 
-请在评审时重点确认以下 5 项决策（括号内为提案推荐结论）：
+以下 5 项决策已于 **2026-12-21** 全部按提案推荐结论拍板定稿，作为 Phase 1 / Phase 2 实施基线：
 
-1. **Q-1 生产环境是否允许普通开发者创建服务端 `draft` 代理？**
-   - *推荐*：**否**（生产环境置 `gateway_security.allow_dev_draft_proxy: false`，仅限 `bench_admin`/`super_admin` 操作服务端代理；普通开发者在生产门户仅使用模式 2A，避免扩大服务端 SSRF 攻击面；测试/开发门户默认开启）。
-2. **Q-2 `config.yaml` 与数据库 `portal_modules` 冲突时的裁决策略？**
-   - *推荐*：**以 DB 为唯一事实源**（`config.yaml` 仅在 DB 缺失对应 `key` 时作基线种子导入，重启不覆盖后台变更；如需回滚提供 UI「恢复基线」按钮或显式 CLI 开关）。
-3. **Q-3 前端 Dev Override（模式 2A）调试面板在生产环境的入口暴露策略？**
-   - *推荐*：**对研发角色或开启 `?dev=1` / 快捷键的用户显示，避免普通非研发业务用户误触**；同时面板内醒目标注“仅在当前浏览器生效，不影响他人，调试前请确认目标服务 `jwt_secret` 安全”。
-4. **Q-4 个人草稿（`draft`）与正式模块同名 `key` 冲突如何处理？**
-   - *推荐*：**服务端 `portal_modules.key` 全局唯一，严禁创建与正式模块同名的草稿**；开发者如需调试存量已上线模块的新代码，统一使用前端模式 2A（Dev Override）在本地浏览器覆盖，确保服务端路由模型简单且零串流风险。
-5. **Q-5 是否在 Phase 2 结束后单独拆分 ADR 推进 `RS256 + JWKS` 非对称验签？**
-   - *推荐*：**是**。当前 `HS256` 共享密钥不阻碍 Phase 1/2 在开发/测试环境先行落地，但若未来有更多外部/跨团队子系统接入，非对称验签是必须补齐的安全底座。
+| 编号 | 评审议题 | 拍板结论 | 状态 | 对应章节 |
+| :--- | :--- | :--- | :---: | :--- |
+| **Q-1** | 生产环境是否允许普通开发者创建服务端 `draft` 代理？ | **否**。生产环境默认 `gateway_security.allow_dev_draft_proxy: false`，仅限 `bench_admin` / `super_admin` 操作服务端代理；普通开发者在生产门户仅使用模式 2A，避免扩大服务端 SSRF 攻击面。开发/测试门户显式设为 `true` 开启模式 2B。 | ✅ 已定稿 | 4.3.4 / 4.4.2 |
+| **Q-2** | `config.yaml` 与数据库 `portal_modules` 冲突时的裁决策略？ | **以 DB 为唯一事实源**。`config.yaml` 仅在 DB 缺失对应 `key` 时作基线种子导入，重启绝不覆盖后台变更；如需回滚，在管理界面提供显式「恢复基线」按钮。 | ✅ 已定稿 | 4.2.2 |
+| **Q-3** | 前端 Dev Override（模式 2A）调试面板在生产环境的入口暴露策略？ | **受控显式触发**。生产环境仅对研发角色或显式通过 `?dev=1` / 快捷键激活的用户显示，避免非研发用户误触；面板内醒目标注“仅在当前浏览器生效，不影响他人”及 `jwt_secret` 安全提醒。 | ✅ 已定稿 | 4.5.5 |
+| **Q-4** | 个人草稿（`draft`）与正式模块同名 `key` 冲突如何处理？ | **全局唯一，严禁创建同名草稿**。`portal_modules.key` 强制唯一；开发者调试存量已上线模块的新代码时，统一使用前端模式 2A（Dev Override）在本地浏览器覆盖，确保服务端路由模型简单且零串流风险。 | ✅ 已定稿 | 4.2.1 / 4.4.2 |
+| **Q-5** | 是否在 Phase 2 结束后单独拆分 ADR 推进 `RS256 + JWKS` 非对称验签？ | **是**。Phase 1/2 沿用现有 `HS256` 共享密钥先行落地（开发调试统一接入测试门户）；Phase 2 完成后单独拆分 ADR-05 推进 `RS256` / `EdDSA` + `/.well-known/jwks.json` 非对称验签底座。 | ✅ 已定稿 | 6 / 7 (Phase 3) |
