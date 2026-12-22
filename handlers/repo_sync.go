@@ -79,8 +79,9 @@ type SyncReposFromManagedResponse struct {
 
 // DeactivateReposFromManagedRequest 表示取消纳管软停用请求体。
 type DeactivateReposFromManagedRequest struct {
-	ProjectIDs []string `json:"project_ids"`
-	Reason     string   `json:"reason"`
+	ProjectIDs   []string        `json:"project_ids"`
+	BenchRepoIDs map[string]uint `json:"bench_repo_ids,omitempty"`
+	Reason       string          `json:"reason"`
 }
 
 // DeactivateRepoResult 表示单条软停用处理结果。
@@ -603,17 +604,27 @@ func DeactivateReposFromManaged(c *gin.Context) {
 
 		var repo models.Repository
 		if err := database.DB.Where("project_id = ?", pid).First(&repo).Error; err != nil {
-			results = append(results, DeactivateRepoResult{
-				ProjectID: pid,
-				Action:    "not_found",
-			})
-			continue
+			fallbackID := uint(0)
+			if req.BenchRepoIDs != nil {
+				fallbackID = req.BenchRepoIDs[pid]
+			}
+			if fallbackID == 0 || database.DB.Where("id = ? AND (project_id = '' OR project_id = ?)", fallbackID, pid).First(&repo).Error != nil {
+				results = append(results, DeactivateRepoResult{
+					ProjectID: pid,
+					Action:    "not_found",
+				})
+				continue
+			}
 		}
 
-		if err := database.DB.Model(&repo).Updates(map[string]interface{}{
+		updates := map[string]interface{}{
 			"is_active":        false,
 			"source_synced_at": &now,
-		}).Error; err != nil {
+		}
+		if strings.TrimSpace(repo.ProjectID) == "" {
+			updates["project_id"] = pid
+		}
+		if err := database.DB.Model(&repo).Updates(updates).Error; err != nil {
 			results = append(results, DeactivateRepoResult{
 				ProjectID:   pid,
 				BenchRepoID: repo.ID,

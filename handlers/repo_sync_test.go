@@ -539,6 +539,73 @@ func TestDeactivateReposFromManaged_WithArchCount(t *testing.T) {
 	if reloaded.IsActive || reloaded.SourceSyncedAt == nil {
 		t.Fatalf("expected IsActive=false and SourceSyncedAt set, got %+v", reloaded)
 	}
+
+	// 验证 bench_repo_ids 兜底停用 project_id 为空的存量仓，且不误停用已被其他 project_id 占用的记录
+	legacyEmpty := models.Repository{
+		Name:       "legacy-empty-pid",
+		ProjectID:  "",
+		URL:        "git@example.com:org/legacy-empty-pid.git",
+		OwnerID:    owner.ID,
+		Branch:     "master",
+		IsActive:   true,
+		SourceType: "manual",
+	}
+	otherOwned := models.Repository{
+		Name:       "other-owned-pid",
+		ProjectID:  "8888",
+		URL:        "git@example.com:org/other-owned-pid.git",
+		OwnerID:    owner.ID,
+		Branch:     "master",
+		IsActive:   true,
+		SourceType: "managed",
+	}
+	db.Create(&legacyEmpty)
+	db.Create(&otherOwned)
+
+	fbBody, _ := json.Marshal(map[string]interface{}{
+		"project_ids": []string{"4002", "4003"},
+		"bench_repo_ids": map[string]uint{
+			"4002": legacyEmpty.ID,
+			"4003": otherOwned.ID,
+		},
+		"reason": "offboard legacy",
+	})
+	wFb := httptest.NewRecorder()
+	reqFb, _ := http.NewRequest("POST", "/api/repos/deactivate-from-managed", bytes.NewReader(fbBody))
+	reqFb.Header.Set("Content-Type", "application/json")
+	reqFb.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(wFb, reqFb)
+	if wFb.Code != http.StatusOK {
+		t.Fatalf("expected 200 for fallback deactivate, got %d: %s", wFb.Code, wFb.Body.String())
+	}
+
+	var respFb struct {
+		Results []struct {
+			ProjectID   string `json:"project_id"`
+			BenchRepoID uint   `json:"bench_repo_id"`
+			Action      string `json:"action"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(wFb.Body.Bytes(), &respFb)
+	if len(respFb.Results) != 2 {
+		t.Fatalf("expected 2 fallback results, got %+v", respFb.Results)
+	}
+	if respFb.Results[0].Action != "deactivated" || respFb.Results[0].BenchRepoID != legacyEmpty.ID {
+		t.Fatalf("expected legacy empty pid repo deactivated, got %+v", respFb.Results[0])
+	}
+	if respFb.Results[1].Action != "not_found" {
+		t.Fatalf("expected other-owned repo protected from wrong pid deactivate, got %+v", respFb.Results[1])
+	}
+
+	var reloadedLegacy, reloadedOther models.Repository
+	db.First(&reloadedLegacy, legacyEmpty.ID)
+	db.First(&reloadedOther, otherOwned.ID)
+	if reloadedLegacy.IsActive || reloadedLegacy.ProjectID != "4002" {
+		t.Fatalf("expected legacyEmpty deactivated with project_id=4002, got %+v", reloadedLegacy)
+	}
+	if !reloadedOther.IsActive || reloadedOther.ProjectID != "8888" {
+		t.Fatalf("expected otherOwned untouched, got %+v", reloadedOther)
+	}
 }
 
 func TestGetRepos_SyncFiltersAndArchModules(t *testing.T) {
