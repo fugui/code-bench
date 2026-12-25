@@ -49,7 +49,7 @@ type Repository struct {
 	ID               uint                 `gorm:"primaryKey" json:"id"`
 	DepartmentID     *uint                `gorm:"index" json:"department_id"`
 	Department       *Department          `gorm:"foreignKey:DepartmentID" json:"department,omitempty"`
-	Name             string               `gorm:"uniqueIndex;not null" json:"name"`
+	Name             string               `gorm:"index;not null" json:"name"`
 	ProjectID        string               `gorm:"default:''" json:"project_id"` // 三方系统中的项目 ID (用于 API 交互)
 	URL              string               `gorm:"not null" json:"url"`          // 仓库 SSH URL 克隆地址
 	HTTPURL          string               `gorm:"default:''" json:"http_url"`   // 仓库 HTTP/HTTPS URL 访问地址

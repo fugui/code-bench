@@ -1212,3 +1212,72 @@ func TestCrossProductDuplicateSubsystemDisambiguation(t *testing.T) {
 		t.Fatalf("expected only repo-prod-a for subA, got %+v", listRespSubA)
 	}
 }
+
+func TestCreateAndUpdateRepo_CrossGroupSameNameAllowed(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	prevSyncURL := models.AppConfig.Sync.RepoDetailURL
+	models.AppConfig.Sync.RepoDetailURL = ""
+	defer func() {
+		models.AppConfig.Sync.RepoDetailURL = prevSyncURL
+	}()
+
+	dept := models.Department{Name: "跨组测试部"}
+	db.Create(&dept)
+	deptID := dept.ID
+	owner := models.User{EmployeeID: "emp_xgroup", Email: "xgroup@example.com", Name: "跨组测试员", DepartmentID: &deptID}
+	db.Create(&owner)
+
+	gin.SetMode(gin.TestMode)
+
+	// 1. 不同代码组下创建同名仓 manifest 均应成功（201）
+	create := func(payload string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(w)
+		req, _ := http.NewRequest("POST", "/api/repos", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		ctx.Request = req
+		CreateRepo(ctx)
+		return w
+	}
+
+	w1 := create(`{"name":"manifest","url":"git@example.com:LT-XY/SW/RSPM/manifest.git","branch":"master","department_id":` + strconv.Itoa(int(dept.ID)) + `,"owner_id":` + strconv.Itoa(int(owner.ID)) + `}`)
+	if w1.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for first manifest, got %d: %s", w1.Code, w1.Body.String())
+	}
+
+	w2 := create(`{"name":"manifest","url":"git@example.com:LT-XY/SW/WSPM/manifest.git","branch":"master","department_id":` + strconv.Itoa(int(dept.ID)) + `,"owner_id":` + strconv.Itoa(int(owner.ID)) + `}`)
+	if w2.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for cross-group manifest, got %d: %s", w2.Code, w2.Body.String())
+	}
+
+	// 2. 同一代码组下重复创建同名仓 manifest 应返回 409 Conflict
+	w3 := create(`{"name":"manifest","url":"git@example.com:LT-XY/SW/WSPM/manifest-alt.git","branch":"master","department_id":` + strconv.Itoa(int(dept.ID)) + `,"owner_id":` + strconv.Itoa(int(owner.ID)) + `}`)
+	if w3.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for same-group duplicate manifest, got %d: %s", w3.Code, w3.Body.String())
+	}
+
+	// 3. 在同一代码组下通过 UpdateRepo 将其他仓改名为 manifest 应返回 409 Conflict
+	wOther := create(`{"name":"other-wspm","url":"git@example.com:LT-XY/SW/WSPM/other-wspm.git","branch":"master","department_id":` + strconv.Itoa(int(dept.ID)) + `,"owner_id":` + strconv.Itoa(int(owner.ID)) + `}`)
+	if wOther.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for other-wspm, got %d: %s", wOther.Code, wOther.Body.String())
+	}
+	var otherRepo models.Repository
+	if err := json.Unmarshal(wOther.Body.Bytes(), &otherRepo); err != nil {
+		t.Fatalf("unmarshal otherRepo: %v", err)
+	}
+
+	wUpd := httptest.NewRecorder()
+	ctxUpd, _ := gin.CreateTestContext(wUpd)
+	ctxUpd.Params = gin.Params{{Key: "id", Value: strconv.Itoa(int(otherRepo.ID))}}
+	reqUpd, _ := http.NewRequest("PATCH", "/api/repos/"+strconv.Itoa(int(otherRepo.ID)), strings.NewReader(`{"name":"manifest"}`))
+	reqUpd.Header.Set("Content-Type", "application/json")
+	ctxUpd.Request = reqUpd
+	UpdateRepo(ctxUpd)
+	if wUpd.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when renaming to duplicate name in same group, got %d: %s", wUpd.Code, wUpd.Body.String())
+	}
+}

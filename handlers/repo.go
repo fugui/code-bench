@@ -116,6 +116,22 @@ func extractRepoPath(repoURL string) string {
 	return strings.Trim(pathPart, "/")
 }
 
+// extractRepoGroupPath 提取代码仓所属代码组路径（优先使用 managed_group_path，否则从 URL 路径中截取最后一段仓名之前的部分）。
+func extractRepoGroupPath(managedGroupPath, repoURL, httpURL string) string {
+	if gp := strings.Trim(strings.TrimSpace(managedGroupPath), "/"); gp != "" {
+		return gp
+	}
+	repoPath := extractRepoPath(repoURL)
+	if repoPath == "" && httpURL != "" {
+		repoPath = extractRepoPath(httpURL)
+	}
+	lastSlash := strings.LastIndex(repoPath, "/")
+	if lastSlash <= 0 {
+		return ""
+	}
+	return strings.Trim(repoPath[:lastSlash], "/")
+}
+
 // extractURLSegments 提取 URL 中所有路径段（用于子系统推断）
 func extractURLSegments(rawURL string) []string {
 	path := extractRepoPath(rawURL)
@@ -494,9 +510,9 @@ func GetRepos(c *gin.Context) {
 	})
 }
 
-// findExistingRepo 检查系统是否已存在相同托管平台项目 (ProjectID)、相同 URL 或相同名称的代码仓
-// 优先以托管平台信息（ProjectID）与代码仓 URL（及标准化路径）为准，次之检查代码仓名称
-func findExistingRepo(name, repoURL, httpURL, projectID string, excludeID uint) (*models.Repository, string) {
+// findExistingRepo 检查系统是否已存在相同托管平台项目 (ProjectID)、相同 URL 或同代码组内相同名称的代码仓
+// 优先以托管平台信息（ProjectID）与代码仓 URL（及标准化路径）为准，次之检查同代码组内代码仓名称
+func findExistingRepo(name, repoURL, httpURL, projectID, managedGroupPath string, excludeID uint) (*models.Repository, string) {
 	name = strings.TrimSpace(name)
 	repoURL = strings.TrimSpace(repoURL)
 	httpURL = strings.TrimSpace(httpURL)
@@ -574,24 +590,34 @@ func findExistingRepo(name, repoURL, httpURL, projectID string, excludeID uint) 
 		}
 		query.Find(&repos)
 		for _, r := range repos {
-			if r.URL != "" && extractRepoPath(r.URL) == targetPath {
+			if r.URL != "" && strings.EqualFold(extractRepoPath(r.URL), targetPath) {
 				return &r, fmt.Sprintf("代码仓路径 '%s' 已存在于已有仓库 '%s' 中，请勿重复添加", targetPath, r.Name)
 			}
-			if r.HTTPURL != "" && extractRepoPath(r.HTTPURL) == targetPath {
+			if r.HTTPURL != "" && strings.EqualFold(extractRepoPath(r.HTTPURL), targetPath) {
 				return &r, fmt.Sprintf("代码仓路径 '%s' 已存在于已有仓库 '%s' 中，请勿重复添加", targetPath, r.Name)
 			}
 		}
 	}
 
-	// 4. 检查代码仓名称 (Name) 是否重复（数据库唯一索引约束）
+	// 4. 检查同代码组内代码仓名称 (Name) 是否重复（允许跨组同名）
 	if name != "" {
-		var existing models.Repository
-		query := database.DB.Where("LOWER(name) = LOWER(?)", name)
+		targetGroupPath := extractRepoGroupPath(managedGroupPath, repoURL, httpURL)
+		var sameNameRepos []models.Repository
+		query := database.DB.Select("id, name, url, http_url, managed_group_path").Where("LOWER(name) = LOWER(?)", name)
 		if excludeID > 0 {
 			query = query.Where("id != ?", excludeID)
 		}
-		if err := query.First(&existing).Error; err == nil {
-			return &existing, fmt.Sprintf("代码仓名称 '%s' 已存在，请勿重复添加", name)
+		if err := query.Find(&sameNameRepos).Error; err == nil {
+			for i := range sameNameRepos {
+				cand := sameNameRepos[i]
+				candGroupPath := extractRepoGroupPath(cand.ManagedGroupPath, cand.URL, cand.HTTPURL)
+				if strings.EqualFold(candGroupPath, targetGroupPath) {
+					if targetGroupPath != "" {
+						return &cand, fmt.Sprintf("代码组 '%s' 下已存在同名代码仓 '%s'，请勿重复添加", targetGroupPath, name)
+					}
+					return &cand, fmt.Sprintf("代码仓名称 '%s' 已存在，请勿重复添加", name)
+				}
+			}
 		}
 	}
 
@@ -662,8 +688,8 @@ func CreateRepo(c *gin.Context) {
 		repo.HTTPURL = formatURLToHTTPS(repo.URL)
 	}
 
-	// 全面防重校验（优先托管平台 ProjectID 与 URL，次之 Name）
-	if existing, reason := findExistingRepo(repo.Name, repo.URL, repo.HTTPURL, repo.ProjectID, 0); existing != nil {
+	// 全面防重校验（优先托管平台 ProjectID 与 URL，次之同代码组内 Name）
+	if existing, reason := findExistingRepo(repo.Name, repo.URL, repo.HTTPURL, repo.ProjectID, repo.ManagedGroupPath, 0); existing != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": reason})
 		return
 	}
@@ -915,7 +941,7 @@ func UpdateRepo(c *gin.Context) {
 		targetProjectID = val
 	}
 
-	if existing, reason := findExistingRepo(targetName, targetURL, targetHTTPURL, targetProjectID, repo.ID); existing != nil {
+	if existing, reason := findExistingRepo(targetName, targetURL, targetHTTPURL, targetProjectID, repo.ManagedGroupPath, repo.ID); existing != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": reason})
 		return
 	}
@@ -1204,8 +1230,8 @@ func ImportRepos(c *gin.Context) {
 			httpURL = formatURLToHTTPS(canonicalURL)
 		}
 
-		// 检查代码仓是否已存在（优先托管平台 ProjectID、仓库 URL 及名称）
-		if existing, reason := findExistingRepo(repoName, canonicalURL, httpURL, projectID, 0); existing != nil {
+		// 检查代码仓是否已存在（优先托管平台 ProjectID、仓库 URL 及同代码组内名称）
+		if existing, reason := findExistingRepo(repoName, canonicalURL, httpURL, projectID, "", 0); existing != nil {
 			log.Printf("Line %d: Repository %s (%s) already exists (%s). Skipping duplicate addition.", lineNum+2, repoName, canonicalURL, reason)
 			duplicateCount++
 			continue

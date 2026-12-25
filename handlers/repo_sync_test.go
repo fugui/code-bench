@@ -315,13 +315,14 @@ func TestSyncReposFromManaged_ConflictAndArchiveAndValidation(t *testing.T) {
 		t.Fatalf("expected 400 for >200 items, got %d", wTooMany.Code)
 	}
 
-	// 2. 混合批次：同名冲突 + 同路径不同 project_id 冲突 + 归档软停用 + 非法分支 + 正常创建
+	// 2. 混合批次：同组同名冲突 + 同路径不同 project_id 冲突 + 归档软停用 + 非法分支 + 非法子系统 + 正常创建 + 跨组同名创建
 	batch := map[string]interface{}{
 		"items": []map[string]interface{}{
 			{
-				"project_id": "9002",
-				"name":       "existing-name",
-				"url":        "git@example.com:b/other-path.git",
+				"project_id":         "9002",
+				"name":               "existing-name",
+				"url":                "git@example.com:a/other-path.git",
+				"managed_group_path": "a",
 			},
 			{
 				"project_id": "9003",
@@ -353,6 +354,13 @@ func TestSyncReposFromManaged_ConflictAndArchiveAndValidation(t *testing.T) {
 				"url":        "git@example.com:c/good-repo.git",
 				"is_active":  true,
 			},
+			{
+				"project_id":         "9007",
+				"name":               "existing-name",
+				"url":                "git@example.com:b/existing-name.git",
+				"managed_group_path": "b",
+				"is_active":          true,
+			},
 		},
 	}
 	bBatch, _ := json.Marshal(batch)
@@ -379,11 +387,12 @@ func TestSyncReposFromManaged_ConflictAndArchiveAndValidation(t *testing.T) {
 		} `json:"summary"`
 	}
 	_ = json.Unmarshal(wBatch.Body.Bytes(), &resp)
-	if resp.Summary.Conflict != 2 || resp.Summary.Updated != 1 || resp.Summary.Error != 2 || resp.Summary.Created != 1 {
+	if resp.Summary.Conflict != 2 || resp.Summary.Updated != 1 || resp.Summary.Error != 2 || resp.Summary.Created != 2 {
 		t.Fatalf("unexpected batch summary: %+v, results: %+v", resp.Summary, resp.Results)
 	}
 	if resp.Results[0].Action != "conflict" || resp.Results[1].Action != "conflict" || resp.Results[2].Action != "updated" ||
-		resp.Results[3].Action != "error" || resp.Results[4].Action != "error" || resp.Results[5].Action != "created" {
+		resp.Results[3].Action != "error" || resp.Results[4].Action != "error" || resp.Results[5].Action != "created" ||
+		resp.Results[6].Action != "created" {
 		t.Fatalf("unexpected action breakdown: %+v", resp.Results)
 	}
 
@@ -922,5 +931,138 @@ func TestSyncReposFromManaged_ArchBindingRejectsCreateMode(t *testing.T) {
 	db.Model(&models.Repository{}).Where("project_id = ?", "7001").Count(&cnt)
 	if cnt != 0 {
 		t.Fatalf("expected repo rolled back when create mode rejected, got count=%d", cnt)
+	}
+}
+
+func TestSyncReposFromManaged_CrossGroupSameNameAndDirtyNameNormalization(t *testing.T) {
+	db := setupTestDB(t)
+	if db == nil {
+		return
+	}
+
+	user := models.User{Username: "approval7", Email: "approval7@example.com", Name: "审批测试员", IsActive: true}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	prod := models.ArchitectureElement{Identifier: "PROD_M", NameCn: "产品M", NameEn: "ProdM", Type: models.ArchTypeProduct}
+	if err := db.Create(&prod).Error; err != nil {
+		t.Fatalf("create prod: %v", err)
+	}
+	sub := models.ArchitectureElement{Identifier: "SUB_M", NameCn: "子系统M", NameEn: "SubM", Type: models.ArchTypeSubsystem, ParentID: &prod.ID}
+	if err := db.Create(&sub).Error; err != nil {
+		t.Fatalf("create sub: %v", err)
+	}
+	mod := models.ArchitectureElement{Identifier: "MOD_WSPM", NameCn: "WSPM模块", NameEn: "ModWSPM", Type: models.ArchTypeModule, ParentID: &sub.ID}
+	if err := db.Create(&mod).Error; err != nil {
+		t.Fatalf("create mod: %v", err)
+	}
+
+	// 预置 ID 834 风格合法仓：LT-XY/SW/RSPM/manifest
+	repoRSPM := models.Repository{
+		Name:             "manifest",
+		ProjectID:        "3556030",
+		URL:              "git@example.com:LT-XY/SW/RSPM/manifest.git",
+		HTTPURL:          "https://example.com/LT-XY/SW/RSPM/manifest.git",
+		OwnerID:          user.ID,
+		Branch:           "master",
+		IsActive:         true,
+		SourceType:       "managed",
+		ManagedGroupPath: "LT-XY/SW/RSPM",
+	}
+	if err := db.Create(&repoRSPM).Error; err != nil {
+		t.Fatalf("create rspm manifest: %v", err)
+	}
+
+	// 预置 ID 835 风格历史脏数据：name 为完整路径 LT-XY/SW/WSPM/manifest
+	repoWSPM := models.Repository{
+		Name:       "LT-XY/SW/WSPM/manifest",
+		ProjectID:  "3540343",
+		URL:        "git@example.com:LT-XY/SW/WSPM/manifest.git",
+		HTTPURL:    "https://example.com/LT-XY/SW/WSPM/manifest.git",
+		OwnerID:    user.ID,
+		Branch:     "master",
+		IsActive:   true,
+		SourceType: "manual",
+	}
+	if err := db.Create(&repoWSPM).Error; err != nil {
+		t.Fatalf("create wspm manifest dirty record: %v", err)
+	}
+
+	secret := "test-secret-approval7"
+	r := buildRepoSyncRouter(secret, false)
+	tok := makeTestJWT(t, secret, user.ID, []string{commonAuth.RolePipelineAdmin})
+
+	postSync := func(item map[string]interface{}) (int, SyncReposFromManagedResponse) {
+		b, _ := json.Marshal(map[string]interface{}{"items": []interface{}{item}})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest("POST", "/api/repos/sync-from-managed", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		r.ServeHTTP(w, req)
+		var out SyncReposFromManagedResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+
+	// 1. 复现审批 #7：推送 project_id=3540343, name="manifest" 并绑定架构元素
+	code1, resp1 := postSync(map[string]interface{}{
+		"project_id":         "3540343",
+		"name":               "manifest",
+		"url":                "git@example.com:LT-XY/SW/WSPM/manifest.git",
+		"http_url":           "https://example.com/LT-XY/SW/WSPM/manifest.git",
+		"managed_group_path": "LT-XY/SW/WSPM",
+		"subsystem_id":       sub.ID,
+		"arch_binding": map[string]interface{}{
+			"mode": "existing",
+			"bindings": []map[string]interface{}{
+				{"element_id": mod.ID},
+			},
+		},
+	})
+	if code1 != http.StatusOK || len(resp1.Results) != 1 || resp1.Results[0].Action != "updated" || resp1.Results[0].BenchRepoID != repoWSPM.ID {
+		t.Fatalf("expected approval #7 sync updated with stable ID %d, code=%d resp=%+v", repoWSPM.ID, code1, resp1)
+	}
+
+	var updatedWSPM models.Repository
+	if err := db.First(&updatedWSPM, repoWSPM.ID).Error; err != nil {
+		t.Fatalf("reload wspm repo: %v", err)
+	}
+	if updatedWSPM.Name != "manifest" || updatedWSPM.SourceType != "managed" || updatedWSPM.ManagedGroupPath != "LT-XY/SW/WSPM" {
+		t.Fatalf("expected wspm repo normalized, got %+v", updatedWSPM)
+	}
+	var updatedMod models.ArchitectureElement
+	if err := db.First(&updatedMod, mod.ID).Error; err != nil {
+		t.Fatalf("reload mod: %v", err)
+	}
+	if updatedMod.RepoID == nil || *updatedMod.RepoID != repoWSPM.ID {
+		t.Fatalf("expected mod bound to wspm repo %d, got %v", repoWSPM.ID, updatedMod.RepoID)
+	}
+
+	// 2. 新增第三个代码组下的同名 manifest 仓 -> 应正常创建
+	code2, resp2 := postSync(map[string]interface{}{
+		"project_id":         "3599999",
+		"name":               "manifest",
+		"url":                "git@example.com:LT-XY/SW/OTHER/manifest.git",
+		"http_url":           "https://example.com/LT-XY/SW/OTHER/manifest.git",
+		"managed_group_path": "LT-XY/SW/OTHER",
+		"owner_id":           user.ID,
+		"is_active":          true,
+	})
+	if code2 != http.StatusOK || len(resp2.Results) != 1 || resp2.Results[0].Action != "created" {
+		t.Fatalf("expected 3rd cross-group manifest created, code=%d resp=%+v", code2, resp2)
+	}
+
+	// 3. 同一代码组内再新建同名 manifest -> 应返回 conflict
+	code3, resp3 := postSync(map[string]interface{}{
+		"project_id":         "3599998",
+		"name":               "manifest",
+		"url":                "git@example.com:LT-XY/SW/WSPM/manifest-alt.git",
+		"http_url":           "https://example.com/LT-XY/SW/WSPM/manifest-alt.git",
+		"managed_group_path": "LT-XY/SW/WSPM",
+		"owner_id":           user.ID,
+	})
+	if code3 != http.StatusOK || len(resp3.Results) != 1 || resp3.Results[0].Action != "conflict" {
+		t.Fatalf("expected same-group duplicate manifest conflict, code=%d resp=%+v", code3, resp3)
 	}
 }

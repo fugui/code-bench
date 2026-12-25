@@ -24,6 +24,10 @@ func InitDB() {
 		log.Fatalf("[Database] Failed to connect database: %v", err)
 	}
 
+	if err := DropLegacyUniqueRepoNameIndex(DB); err != nil {
+		log.Fatalf("[Database] Failed to drop legacy unique index on repositories.name: %v", err)
+	}
+
 	log.Println("[Database] AutoMigrating database schema...")
 	err = DB.AutoMigrate(
 		&models.User{},

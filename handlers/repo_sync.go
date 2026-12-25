@@ -391,8 +391,8 @@ func upsertManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID uint, 
 			var allRepos []models.Repository
 			if err := db.Select("id, name, url, http_url, project_id").Find(&allRepos).Error; err == nil {
 				for _, r := range allRepos {
-					pathMatch := (r.URL != "" && extractRepoPath(r.URL) == targetPath) ||
-						(r.HTTPURL != "" && extractRepoPath(r.HTTPURL) == targetPath)
+					pathMatch := (r.URL != "" && strings.EqualFold(extractRepoPath(r.URL), targetPath)) ||
+						(r.HTTPURL != "" && strings.EqualFold(extractRepoPath(r.HTTPURL), targetPath))
 					if !pathMatch {
 						continue
 					}
@@ -412,13 +412,59 @@ func upsertManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID uint, 
 	}
 
 	if matched {
+		effectiveGroupPath := existing.ManagedGroupPath
+		if item.ManagedGroupPath != nil {
+			effectiveGroupPath = strings.TrimSpace(*item.ManagedGroupPath)
+		}
+		effectiveSSHURL := existing.URL
+		if sshURL != "" {
+			effectiveSSHURL = sshURL
+		}
+		effectiveHTTPURL := existing.HTTPURL
+		if httpURL != "" {
+			effectiveHTTPURL = httpURL
+		}
+		targetPath := extractRepoPath(effectiveSSHURL)
+		if targetPath == "" && effectiveHTTPURL != "" {
+			targetPath = extractRepoPath(effectiveHTTPURL)
+		}
+		targetGroupPath := extractRepoGroupPath(effectiveGroupPath, effectiveSSHURL, effectiveHTTPURL)
+
+		// 路径冲突校验（防止更新后与既有其他仓库指向同一物理路径）
+		if targetPath != "" && (sshURL != "" || httpURL != "") {
+			var otherRepos []models.Repository
+			if err := db.Select("id, url, http_url").Where("id != ?", existing.ID).Find(&otherRepos).Error; err == nil {
+				for _, r := range otherRepos {
+					if (r.URL != "" && strings.EqualFold(extractRepoPath(r.URL), targetPath)) ||
+						(r.HTTPURL != "" && strings.EqualFold(extractRepoPath(r.HTTPURL), targetPath)) {
+						res.Action = "conflict"
+						res.BenchRepoID = r.ID
+						res.Error = fmt.Sprintf("代码仓路径 '%s' 与既有仓库 (ID: %d) 冲突", targetPath, r.ID)
+						return res, nil, nil
+					}
+				}
+			}
+		}
+
+		// 同组改名查重（允许跨代码组同名仓并存）
 		if name != "" && !strings.EqualFold(name, existing.Name) {
-			var nameConflict models.Repository
-			if err := db.Select("id, name").Where("LOWER(name) = LOWER(?) AND id != ?", name, existing.ID).First(&nameConflict).Error; err == nil {
-				res.Action = "conflict"
-				res.BenchRepoID = nameConflict.ID
-				res.Error = fmt.Sprintf("代码仓名称 '%s' 与既有仓库 (ID: %d) 冲突", name, nameConflict.ID)
-				return res, nil, nil
+			var sameNameRepos []models.Repository
+			if err := db.Select("id, name, url, http_url, managed_group_path").
+				Where("LOWER(name) = LOWER(?) AND id != ?", name, existing.ID).
+				Find(&sameNameRepos).Error; err == nil {
+				for _, cand := range sameNameRepos {
+					candGroupPath := extractRepoGroupPath(cand.ManagedGroupPath, cand.URL, cand.HTTPURL)
+					if strings.EqualFold(candGroupPath, targetGroupPath) {
+						res.Action = "conflict"
+						res.BenchRepoID = cand.ID
+						if targetGroupPath != "" {
+							res.Error = fmt.Sprintf("代码组 '%s' 下代码仓名称 '%s' 与既有仓库 (ID: %d) 冲突", targetGroupPath, name, cand.ID)
+						} else {
+							res.Error = fmt.Sprintf("代码仓名称 '%s' 与既有仓库 (ID: %d) 冲突", name, cand.ID)
+						}
+						return res, nil, nil
+					}
+				}
 			}
 		}
 
@@ -501,18 +547,34 @@ func upsertManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID uint, 
 		return res, &beforeSnap, &afterSnap
 	}
 
-	// 3. 新建分支：校验必填与同名冲突
+	// 3. 新建分支：校验必填与同代码组内同名冲突（允许跨组同名仓并存）
 	if name == "" || sshURL == "" {
 		res.Action = "error"
 		res.Error = "新建仓库时 name 与 url 不能为空"
 		return res, nil, nil
 	}
-	var nameDup models.Repository
-	if err := db.Select("id, name").Where("LOWER(name) = LOWER(?)", name).First(&nameDup).Error; err == nil {
-		res.Action = "conflict"
-		res.BenchRepoID = nameDup.ID
-		res.Error = fmt.Sprintf("代码仓名称 '%s' 已存在于仓库 (ID: %d)", name, nameDup.ID)
-		return res, nil, nil
+	groupPath := ""
+	if item.ManagedGroupPath != nil {
+		groupPath = strings.TrimSpace(*item.ManagedGroupPath)
+	}
+	targetGroupPath := extractRepoGroupPath(groupPath, sshURL, httpURL)
+	var sameNameRepos []models.Repository
+	if err := db.Select("id, name, url, http_url, managed_group_path").
+		Where("LOWER(name) = LOWER(?)", name).
+		Find(&sameNameRepos).Error; err == nil {
+		for _, cand := range sameNameRepos {
+			candGroupPath := extractRepoGroupPath(cand.ManagedGroupPath, cand.URL, cand.HTTPURL)
+			if strings.EqualFold(candGroupPath, targetGroupPath) {
+				res.Action = "conflict"
+				res.BenchRepoID = cand.ID
+				if targetGroupPath != "" {
+					res.Error = fmt.Sprintf("代码组 '%s' 下代码仓名称 '%s' 已存在于仓库 (ID: %d)", targetGroupPath, name, cand.ID)
+				} else {
+					res.Error = fmt.Sprintf("代码仓名称 '%s' 已存在于仓库 (ID: %d)", name, cand.ID)
+				}
+				return res, nil, nil
+			}
+		}
 	}
 
 	branch := "master"
@@ -532,10 +594,6 @@ func upsertManagedRepoItem(db *gorm.DB, item ManagedRepoSyncItem, actorID uint, 
 	if item.SubsystemID != nil && *item.SubsystemID > 0 {
 		v := *item.SubsystemID
 		subsysID = &v
-	}
-	groupPath := ""
-	if item.ManagedGroupPath != nil {
-		groupPath = strings.TrimSpace(*item.ManagedGroupPath)
 	}
 	effectiveArchived := item.IsArchived != nil && *item.IsArchived
 	desiredActive := true
