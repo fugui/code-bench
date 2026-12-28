@@ -179,13 +179,13 @@ function Login({ onLoginSuccess }: LoginProps) {
           </h2>
 
           <p style={{ color: '#64748b', fontSize: '0.98rem', lineHeight: 1.65, margin: '0 0 1.25rem' }}>
-            沉淀架构与契约真值，构筑测试与质量防线<br/>
+            沉淀架构与契约真值，构筑质量与验证防线<br/>
             让 AI 时代的每一次代码演进都清晰、可信、快交付
           </p>
 
           {/* 5-stage lifecycle strip */}
           <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem', marginBottom: '1.35rem' }}>
-            {['架构文档', '契约管理', '录制回放', '代码看护', '极速构建'].map((stage, i, arr) => (
+            {['架构文档', '契约管理', '代码看护', '极速构建', '录制回放'].map((stage, i, arr) => (
               <React.Fragment key={stage}>
                 <span style={{
                   fontSize: '0.72rem', fontWeight: 500, color: '#cbd5e1',
@@ -204,9 +204,9 @@ function Login({ onLoginSuccess }: LoginProps) {
           {/* Feature list */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
             {[
-              { icon: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5', title: '架构文档与事实源', desc: '代码反推架构文档与规范治理，沉淀人与 AI 共享的系统真值' },
-              { icon: 'M22 12h-4l-3 9L9 3l-3 9H2', title: '活体契约与组件测试 (Code-Contract)', desc: '面向进程外部 RPC / PubSub 的契约管理、现网请求录制与回放测试' },
-              { icon: 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z', title: '质量看护与极速构建 (Code-Shield · Code-Pipeline)', desc: 'Code-Shield 守住代码质量底线，Code-Pipeline 驱动快速构建流水线' },
+              { icon: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5', title: '架构文档与活体契约', desc: '代码反推架构文档与接口契约治理，沉淀人与 AI 共享的系统真值' },
+              { icon: 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z', title: '代码看护与极速构建', desc: '自动化代码质量审查守住安全底线，敏捷流水线驱动全链路快速构建' },
+              { icon: 'M22 12h-4l-3 9L9 3l-3 9H2', title: '流量录制与回放验证', desc: '面向 RPC / PubSub 录制现网真实请求，自动化回放完成组件回归测试' },
             ].map((f, i) => (
               <div key={i} className="feature-item" style={{
                 display: 'flex', alignItems: 'center', gap: '1rem', padding: '0.8rem 1rem',

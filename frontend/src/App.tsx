@@ -254,7 +254,7 @@ function Home({ modules }: { modules: ModuleMeta[] }) {
             欢迎使用 CodeBench 开发者综合工作台
           </h2>
           <p style={{ color: 'var(--text-secondary)', fontSize: '1rem', lineHeight: 1.6, margin: 0, maxWidth: '800px' }}>
-            涵盖架构文档、活体契约与录制回放（Code-Contract）、代码质量看护（Code-Shield）与快速构建流水线（Code-Pipeline）等核心子系统。您可直接在卡片上点击钉选，个性化定制左侧常用菜单栏。
+            涵盖架构文档、契约管理、代码看护、极速构建与录制回放等全链路研发能力。您可直接在卡片上点击钉选，个性化定制左侧常用菜单栏。
           </p>
         </div>
 
