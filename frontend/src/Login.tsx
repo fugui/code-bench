@@ -206,7 +206,7 @@ function Login({ onLoginSuccess }: LoginProps) {
             {[
               { icon: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5', title: '架构文档与活体契约', desc: '代码反推架构文档与接口契约治理，沉淀人与 AI 共享的系统真值' },
               { icon: 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z', title: '代码看护与极速构建', desc: '自动化代码质量审查守住安全底线，敏捷流水线驱动全链路快速构建' },
-              { icon: 'M22 12h-4l-3 9L9 3l-3 9H2', title: '流量录制与回放验证', desc: '面向 RPC / PubSub 录制现网真实请求，自动化回放完成组件回归测试' },
+              { icon: 'M22 12h-4l-3 9L9 3l-3 9H2', title: '请求录制与回放验证', desc: '面向 RPC / PubSub 采集现网真实请求，自动化回放完成组件回归测试' },
             ].map((f, i) => (
               <div key={i} className="feature-item" style={{
                 display: 'flex', alignItems: 'center', gap: '1rem', padding: '0.8rem 1rem',
