@@ -140,7 +140,7 @@ function Login({ onLoginSuccess }: LoginProps) {
       {/* Left Panel — Branding & Features */}
       <div style={{
         flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center',
-        padding: '3rem', position: 'relative', overflow: 'hidden',
+        padding: '2.5rem 2.75rem', position: 'relative', overflow: 'hidden',
         background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #0f172a 100%)',
         borderRadius: '16px 0 0 16px'
       }}>
@@ -159,39 +159,57 @@ function Login({ onLoginSuccess }: LoginProps) {
         {/* Content */}
         <div style={{ position: 'relative', zIndex: 1, maxWidth: '520px', animation: 'fadeInUp 0.8s ease' }}>
           {/* Logo */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '3rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1.75rem' }}>
             <div style={{ width: '44px', height: '44px', borderRadius: '10px', background: 'linear-gradient(135deg, #3b82f6 0%, #a855f7 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'white', fontWeight: 700, fontSize: '1.25rem', boxShadow: '0 4px 10px rgba(59, 130, 246, 0.3)' }}>
               CB
             </div>
             <div>
               <h1 style={{ margin: 0, fontSize: '1.6rem', fontWeight: 700, color: '#f1f5f9', letterSpacing: '1px' }}>CodeBench</h1>
-              <span style={{ fontSize: '0.75rem', color: '#64748b', letterSpacing: '2px', textTransform: 'uppercase' }}>开发者综合工作台</span>
+              <span style={{ fontSize: '0.75rem', color: '#64748b', letterSpacing: '2px', textTransform: 'uppercase' }}>AI 时代研发工程工作台</span>
             </div>
           </div>
 
           <h2 style={{
-            fontSize: '2.25rem', fontWeight: 700, lineHeight: 1.3, margin: '0 0 1rem',
+            fontSize: '2.25rem', fontWeight: 700, lineHeight: 1.3, margin: '0 0 0.85rem',
             background: 'linear-gradient(135deg, #f1f5f9 0%, #94a3b8 100%)',
             WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
             backgroundClip: 'text'
           }}>
-            统一门户与网关<br/>一站式开发者平台
+            AI 时代的<br/>全链路开发者平台
           </h2>
 
-          <p style={{ color: '#64748b', fontSize: '1.05rem', lineHeight: 1.7, margin: '0 0 2.5rem' }}>
-            整合代码扫描 · 统一身份认证 · 动态路由转发<br/>
-            仅需一次登录，畅享多微服务效能工具
+          <p style={{ color: '#64748b', fontSize: '0.98rem', lineHeight: 1.65, margin: '0 0 1.25rem' }}>
+            沉淀架构与契约真值，构筑测试与质量防线<br/>
+            让 AI 时代的每一次代码演进都清晰、可信、快交付
           </p>
 
+          {/* 5-stage lifecycle strip */}
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem', marginBottom: '1.35rem' }}>
+            {['架构文档', '契约管理', '录制回放', '代码看护', '极速构建'].map((stage, i, arr) => (
+              <React.Fragment key={stage}>
+                <span style={{
+                  fontSize: '0.72rem', fontWeight: 500, color: '#cbd5e1',
+                  padding: '0.22rem 0.55rem', borderRadius: '999px',
+                  background: 'rgba(59,130,246,0.1)', border: '1px solid rgba(148,163,184,0.18)'
+                }}>
+                  {stage}
+                </span>
+                {i < arr.length - 1 && (
+                  <span style={{ color: '#475569', fontSize: '0.72rem' }}>→</span>
+                )}
+              </React.Fragment>
+            ))}
+          </div>
+
           {/* Feature list */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
             {[
-              { icon: 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z', title: '单点登录集成 (SSO)', desc: '支持 OAuth2/OIDC 企业级单点认证' },
-              { icon: 'M13 10V3L4 14h7v7l9-11h-7z', title: '无缝微前端载入', desc: '独立开发部署，动态无感知渲染' },
-              { icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z', title: '微服务动态网关', desc: '内建轻量化网关，零配置自动转发' },
+              { icon: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5', title: '架构文档与事实源', desc: '代码反推架构文档与规范治理，沉淀人与 AI 共享的系统真值' },
+              { icon: 'M22 12h-4l-3 9L9 3l-3 9H2', title: '活体契约与组件测试 (Code-Contract)', desc: '面向进程外部 RPC / PubSub 的契约管理、现网请求录制与回放测试' },
+              { icon: 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z', title: '质量看护与极速构建 (Code-Shield · Code-Pipeline)', desc: 'Code-Shield 守住代码质量底线，Code-Pipeline 驱动快速构建流水线' },
             ].map((f, i) => (
               <div key={i} className="feature-item" style={{
-                display: 'flex', alignItems: 'center', gap: '1rem', padding: '0.875rem 1rem',
+                display: 'flex', alignItems: 'center', gap: '1rem', padding: '0.8rem 1rem',
                 borderRadius: '10px', background: 'rgba(255,255,255,0.04)',
                 border: '1px solid rgba(255,255,255,0.06)',
                 transition: 'all 0.3s ease', cursor: 'default',
@@ -238,7 +256,9 @@ function Login({ onLoginSuccess }: LoginProps) {
               position: 'relative'
             }}>
               <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+                <polyline points="2 17 12 22 22 17"/>
+                <polyline points="2 12 12 17 22 12"/>
               </svg>
               {/* Pulsing ring */}
               <div style={{ position: 'absolute', inset: '-4px', borderRadius: '18px', border: '1px solid rgba(59,130,246,0.3)', animation: 'pulse 2s ease-in-out infinite' }} />
@@ -315,7 +335,7 @@ function Login({ onLoginSuccess }: LoginProps) {
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#475569" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ position: 'absolute', left: '0.875rem', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}>
                     <path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/>
                   </svg>
-                  <input id="login-username" className="login-input" required type="email" placeholder="如: admin@code-shield.com" value={email} onChange={e => setEmail(e.target.value)}
+                  <input id="login-username" className="login-input" required type="email" placeholder="如: name@company.com" value={email} onChange={e => setEmail(e.target.value)}
                     style={{ width: '100%', padding: '0.8rem 0.875rem 0.8rem 2.75rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.08)', background: 'rgba(255,255,255,0.04)', color: '#f1f5f9', fontSize: '0.9rem', boxSizing: 'border-box', transition: 'all 0.25s ease', outline: 'none' }}
                   />
                 </div>
