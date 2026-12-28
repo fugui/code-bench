@@ -4,11 +4,8 @@ import (
 	"context"
 	"embed"
 	"flag"
-	"fmt"
 	"log"
-	"net/http"
 	"os"
-	"strings"
 
 	"code-bench/database"
 	"code-bench/gateway"
@@ -69,19 +66,6 @@ func main() {
 		ExtraNoRoute:      gwRouter.HandleNoRoute,
 		CustomMiddlewares: []gin.HandlerFunc{
 			commonAudit.Middleware("bench"),
-			gin.CustomRecovery(func(c *gin.Context, err any) {
-				if err == http.ErrAbortHandler {
-					c.Abort()
-					return
-				}
-				errStr := fmt.Sprintf("%v", err)
-				if strings.Contains(errStr, "net/http: abort Handler") || strings.Contains(errStr, "broken pipe") {
-					c.Abort()
-					return
-				}
-				log.Printf("[Recovery] panic recovered: %v", err)
-				c.AbortWithStatus(http.StatusInternalServerError)
-			}),
 		},
 		OnShutdown: func(ctx context.Context) {
 			_ = commonAudit.Close(ctx)

@@ -3,12 +3,14 @@ package gateway
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"code-bench/models"
 	commonAudit "code-common/backend/audit"
@@ -52,6 +54,50 @@ func (r *Router) ReloadFromDB(db *gorm.DB) error {
 	return r.ReloadFromModules(modules)
 }
 
+// proxyErrorLogWriter 过滤反向代理流式响应中断时产生的常规断连噪音日志。
+type proxyErrorLogWriter struct {
+	out io.Writer
+}
+
+func (w *proxyErrorLogWriter) Write(p []byte) (int, error) {
+	msg := string(p)
+	if strings.Contains(msg, "httputil: ReverseProxy read error during body copy:") &&
+		(strings.Contains(msg, "unexpected EOF") ||
+			strings.Contains(msg, "context canceled") ||
+			strings.Contains(msg, "broken pipe") ||
+			strings.Contains(msg, "connection reset by peer")) {
+		return len(p), nil
+	}
+	out := w.out
+	if out == nil {
+		out = log.Writer()
+	}
+	return out.Write(p)
+}
+
+func newFilteredProxyErrorLogger(out io.Writer) *log.Logger {
+	return log.New(&proxyErrorLogWriter{out: out}, "", log.LstdFlags)
+}
+
+func isSSERequest(req *http.Request) bool {
+	return strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/event-stream")
+}
+
+// serveProxy 就地静默拦截 ReverseProxy 在流式拷贝中断时抛出的 http.ErrAbortHandler，
+// 避免其冒泡到 Gin Recovery 被打印为错误堆栈并写入 c.Errors（Error #01）。
+func serveProxy(c *gin.Context, proxy *httputil.ReverseProxy) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+				c.Abort()
+				return
+			}
+			panic(rec)
+		}
+	}()
+	proxy.ServeHTTP(c.Writer, c.Request)
+}
+
 // ReloadFromModules 使用给定模块切片构造新快照并原子替换。
 func (r *Router) ReloadFromModules(modules []models.PortalModule) error {
 	nextMap := make(map[string]*moduleProxyEntry, len(modules))
@@ -70,6 +116,7 @@ func (r *Router) ReloadFromModules(modules []models.PortalModule) error {
 		}
 		proxy := httputil.NewSingleHostReverseProxy(target)
 		modKey := key
+		proxy.ErrorLog = newFilteredProxyErrorLogger(nil)
 		proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, proxyErr error) {
 			if errors.Is(proxyErr, context.Canceled) || strings.Contains(proxyErr.Error(), "context canceled") {
 				return
@@ -152,9 +199,16 @@ func (r *Router) HandleNoRoute(c *gin.Context) bool {
 
 	// 反向代理微服务请求，由目标微服务自身审计中间件负责记录，bench 网关层跳过
 	commonAudit.Skip(c)
+	if isSSERequest(c.Request) {
+		// 清除 http.Server.WriteTimeout，避免网关每 120s 主动截断 SSE 长连接
+		rc := http.NewResponseController(c.Writer)
+		if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			log.Printf("[Gateway] Failed to clear write deadline for SSE request %s: %v", c.Request.URL.Path, err)
+		}
+	}
 	if r.ginLog {
 		log.Printf("[Proxy] Forwarding request %s %s to %s", c.Request.Method, c.Request.URL.Path, entry.key)
 	}
-	entry.proxy.ServeHTTP(c.Writer, c.Request)
+	serveProxy(c, entry.proxy)
 	return true
 }
