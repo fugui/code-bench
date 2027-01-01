@@ -156,7 +156,7 @@ type PortalModule struct {
 	OwnerID           *uint          `gorm:"index" json:"owner_id,omitempty"`
 	Source            string         `gorm:"size:20;default:'ui';not null" json:"source"`
 	LastHealthStatus  string         `gorm:"size:20;default:''" json:"last_health_status"` // "healthy" | "unhealthy" | ""
-	LastHealthVersion string         `gorm:"size:64;default:''" json:"last_health_version"`
+	LastHealthVersion string         `gorm:"size:255;default:''" json:"last_health_version"`
 	LastCheckedAt     *time.Time     `json:"last_checked_at,omitempty"`
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`

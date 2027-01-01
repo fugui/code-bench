@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -691,6 +692,19 @@ type probeResponse struct {
 	Version     probeCheckResult `json:"version"`
 	RemoteEntry probeCheckResult `json:"remote_entry"`
 	CheckedAt   time.Time        `json:"checked_at"`
+	SaveError   string           `json:"save_error,omitempty"`
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	trimmed := strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return trimmed
 }
 
 func readLimitedBody(r io.Reader) ([]byte, error) {
@@ -850,6 +864,7 @@ func ProbeModule(c *gin.Context) {
 
 	checkedAt := time.Now()
 	overallOK := healthRes.OK && entryRes.OK
+	var saveErrMsg string
 
 	if req.SaveResult && targetMod != nil {
 		status := "unhealthy"
@@ -860,12 +875,16 @@ func ProbeModule(c *gin.Context) {
 		if ver == "" {
 			ver = healthRes.Version
 		}
+		ver = truncateRunes(ver, models.MaxLastHealthVersionLen)
 		updates := map[string]any{
 			"last_health_status":  status,
 			"last_health_version": ver,
 			"last_checked_at":     &checkedAt,
 		}
-		_ = database.DB.Model(targetMod).Updates(updates).Error
+		if err := database.DB.Model(targetMod).Updates(updates).Error; err != nil {
+			log.Printf("[PortalModules] Failed to persist probe result for module %s (id=%d): %v", targetMod.Key, targetMod.ID, err)
+			saveErrMsg = err.Error()
+		}
 	}
 
 	c.JSON(http.StatusOK, probeResponse{
@@ -874,5 +893,6 @@ func ProbeModule(c *gin.Context) {
 		Version:     versionRes,
 		RemoteEntry: entryRes,
 		CheckedAt:   checkedAt,
+		SaveError:   saveErrMsg,
 	})
 }

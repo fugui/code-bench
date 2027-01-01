@@ -20,6 +20,8 @@ const (
 	ModuleSourceConfig   = "config"   // 来自 config.yaml 基线种子
 	ModuleSourceUI       = "ui"       // 通过管理界面 / 草稿入口创建
 	ModuleSourceRegistry = "registry" // 预留：未来自动注册 API 写入
+
+	MaxLastHealthVersionLen = 255 // last_health_version 列宽上限（兼容 -dirty 与完整构建指纹）
 )
 
 // PortalModule 是微前端动态模块注册表模型（portal_modules）。
@@ -42,7 +44,7 @@ type PortalModule struct {
 	Owner             *User          `gorm:"foreignKey:OwnerID" json:"owner,omitempty"`
 	Source            string         `gorm:"size:20;default:'ui';not null" json:"source"`
 	LastHealthStatus  string         `gorm:"size:20;default:''" json:"last_health_status"` // "healthy" | "unhealthy" | ""
-	LastHealthVersion string         `gorm:"size:64;default:''" json:"last_health_version"`
+	LastHealthVersion string         `gorm:"size:255;default:''" json:"last_health_version"`
 	LastCheckedAt     *time.Time     `json:"last_checked_at,omitempty"`
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`

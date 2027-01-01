@@ -68,6 +68,7 @@ interface ProbeReport {
   version: ProbeCheckResult;
   remote_entry: ProbeCheckResult;
   checked_at: string;
+  save_error?: string;
 }
 
 interface ModuleFormState {
@@ -132,6 +133,7 @@ export default function ModuleManagement() {
 
   const [probeOpen, setProbeOpen] = useState(false);
   const [probing, setProbing] = useState(false);
+  const [batchProbing, setBatchProbing] = useState(false);
   const [probeTarget, setProbeTarget] = useState<{ key: string; title: string; url: string } | null>(null);
   const [probeReport, setProbeReport] = useState<ProbeReport | null>(null);
 
@@ -293,7 +295,11 @@ export default function ModuleManagement() {
       if (!res.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      setProbeReport(data as ProbeReport);
+      const report = data as ProbeReport;
+      setProbeReport(report);
+      if (report.save_error) {
+        showToast(`探测完成，但结果保存失败: ${report.save_error}`, 'error');
+      }
       if (target.saveResult) {
         await fetchModules();
         notifyModulesChanged();
@@ -303,6 +309,72 @@ export default function ModuleManagement() {
       setProbeOpen(false);
     } finally {
       setProbing(false);
+    }
+  };
+
+  const runProbeAll = async () => {
+    const targets = items.filter((m) => m.stage !== 'disabled');
+    if (targets.length === 0) {
+      showToast('暂无可探测的非停用模块', 'info');
+      return;
+    }
+    setBatchProbing(true);
+    try {
+      let healthyCount = 0;
+      let unhealthyCount = 0;
+      let saveErrorCount = 0;
+      let requestErrorCount = 0;
+
+      const results = await Promise.allSettled(
+        targets.map(async (m) => {
+          const res = await authFetch('/api/admin/modules/probe', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: m.id,
+              key: m.key,
+              url: m.url,
+              save_result: true,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+          }
+          return data as ProbeReport;
+        })
+      );
+
+      for (const r of results) {
+        if (r.status === 'rejected') {
+          requestErrorCount += 1;
+          continue;
+        }
+        if (r.value.save_error) {
+          saveErrorCount += 1;
+        }
+        if (r.value.ok) {
+          healthyCount += 1;
+        } else {
+          unhealthyCount += 1;
+        }
+      }
+
+      await fetchModules();
+      notifyModulesChanged();
+
+      const parts = [`健康 ${healthyCount}`, `异常 ${unhealthyCount}`];
+      if (saveErrorCount > 0) parts.push(`保存失败 ${saveErrorCount}`);
+      if (requestErrorCount > 0) parts.push(`请求失败 ${requestErrorCount}`);
+
+      const toastType =
+        saveErrorCount > 0 || requestErrorCount > 0
+          ? 'error'
+          : unhealthyCount > 0
+            ? 'warning'
+            : 'success';
+      showToast(`批量探测完成（共 ${targets.length} 个）：${parts.join('，')}`, toastType);
+    } finally {
+      setBatchProbing(false);
     }
   };
 
@@ -418,6 +490,15 @@ export default function ModuleManagement() {
           </p>
         </div>
         <div style={{ display: 'flex', gap: '0.6rem' }}>
+          <button
+            type="button"
+            className="mod-mgmt-btn"
+            disabled={batchProbing || loading || items.every((m) => m.stage === 'disabled')}
+            onClick={runProbeAll}
+          >
+            <Activity size={14} />
+            {batchProbing ? '探测中...' : '探测全部'}
+          </button>
           <button type="button" className="mod-mgmt-btn" onClick={fetchModules}>
             <RefreshCw size={14} />
             刷新

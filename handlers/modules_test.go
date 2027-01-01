@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"code-bench/database"
 	"code-bench/gateway"
@@ -437,5 +438,94 @@ func TestProbeModule_SuccessAndSSRFReject(t *testing.T) {
 	w = doModReq(r, http.MethodPost, "/api/admin/modules/probe", `{"key":"evil","url":"http://169.254.169.254"}`, adminTok)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected metadata probe rejected with 400, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestProbeModule_LongVersionAndTruncation(t *testing.T) {
+	db, r, _ := setupModulesTestEnv(t)
+	adminUser := makeTestUser(t, db, "lvadmin@test.com", "lvadmin", []string{commonAuth.RoleBenchAdmin}, nil, "")
+	adminTok := makeTestToken(t, adminUser)
+
+	// 1. 防止字段列宽回归（SQLite 不强制 varchar(N) 约束，直接校验 GORM schema metadata）
+	stmt := &gorm.Statement{DB: db}
+	if err := stmt.Parse(&models.PortalModule{}); err != nil {
+		t.Fatalf("failed to parse PortalModule schema: %v", err)
+	}
+	field := stmt.Schema.LookUpField("LastHealthVersion")
+	if field == nil {
+		t.Fatalf("LastHealthVersion field not found in schema")
+	}
+	if field.Size != models.MaxLastHealthVersionLen {
+		t.Fatalf("expected LastHealthVersion size %d, got %d", models.MaxLastHealthVersionLen, field.Size)
+	}
+
+	var currentVersion string
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/api/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/api/version":
+			w.Header().Set("Content-Type", "application/json")
+			body, _ := json.Marshal(map[string]string{"full_version": currentVersion})
+			_, _ = w.Write(body)
+		case "/shield/assets/remoteEntry.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`export function init(){}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockUp.Close()
+
+	mod := models.PortalModule{
+		Key:        "shield",
+		URL:        mockUp.URL,
+		Title:      "代码质量",
+		Stage:      models.ModuleStagePublished,
+		Visibility: models.ModuleVisibilityPublic,
+	}
+	db.Create(&mod)
+
+	// 2. 真实 76 字符 -dirty 版本串完整落库
+	currentVersion = "v2.0.0-72-gdf38ccb-dirty (commit: df38ccb-dirty, built: 2026-12-31 09:26:00)"
+	body := `{"id":` + strconv.Itoa(int(mod.ID)) + `,"key":"shield","url":"` + mockUp.URL + `","save_result":true}`
+	w := doModReq(r, http.MethodPost, "/api/admin/modules/probe", body, adminTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected probe 200, got %d %s", w.Code, w.Body.String())
+	}
+	var report probeResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+		t.Fatalf("failed to decode probe response: %v", err)
+	}
+	if !report.OK || report.SaveError != "" {
+		t.Fatalf("expected ok probe with empty save_error, got %+v", report)
+	}
+	var refreshed models.PortalModule
+	db.First(&refreshed, mod.ID)
+	if refreshed.LastHealthStatus != "healthy" || refreshed.LastHealthVersion != currentVersion {
+		t.Fatalf("expected full version persisted, got status=%q version=%q", refreshed.LastHealthStatus, refreshed.LastHealthVersion)
+	}
+
+	// 3. 超过 255 字符（含多字节 UTF-8 字符）时按 rune 安全截断
+	currentVersion = strings.Repeat("版", models.MaxLastHealthVersionLen+20)
+	w = doModReq(r, http.MethodPost, "/api/admin/modules/probe", body, adminTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected probe 200 for oversized version, got %d %s", w.Code, w.Body.String())
+	}
+	var overReport probeResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &overReport); err != nil {
+		t.Fatalf("failed to decode oversized probe response: %v", err)
+	}
+	if !overReport.OK || overReport.SaveError != "" {
+		t.Fatalf("expected ok probe with empty save_error for oversized version, got %+v", overReport)
+	}
+	var refreshedOver models.PortalModule
+	db.First(&refreshedOver, mod.ID)
+	if gotRunes := utf8.RuneCountInString(refreshedOver.LastHealthVersion); gotRunes != models.MaxLastHealthVersionLen {
+		t.Fatalf("expected truncated version rune len %d, got %d", models.MaxLastHealthVersionLen, gotRunes)
+	}
+	if !utf8.ValidString(refreshedOver.LastHealthVersion) {
+		t.Fatalf("expected truncated version to remain valid UTF-8")
 	}
 }
